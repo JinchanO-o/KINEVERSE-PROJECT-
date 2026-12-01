@@ -8,11 +8,12 @@ using UnityEngine.InputSystem.UI;
 #endif
 
 /// <summary>
-/// Screen UI and post-processing: centre crosshair (walk mode), frame-lock label and border (L), context prompt,
-/// distance and size readout, pause menu (Esc), controls panel (F1), vignette, and subtle depth of field that
-/// focuses on the targeted item. Pausing frees the cursor; resuming gives it back to the current view mode
-/// (FrameLockView), so frame-lock mode keeps its visible cursor.
-/// Builds its own Canvas, EventSystem and Volume at runtime. Attach to a "HUD" object.
+/// Screen UI and post-processing: context prompt, target and size readout, pause menu (Esc), controls panel (F1),
+/// vignette, and (perspective cameras only) subtle depth of field that focuses on the targeted item. On the 2.5D stage
+/// (no FrameLockView) the cursor is always free, also after resuming from the pause menu. With the first-person
+/// character it also shows the centre crosshair (walk mode) and the frame-lock label and border (L), and resuming
+/// gives the cursor back to the current view mode.
+/// Builds its own Canvas, EventSystem and Volume at runtime; PartTray shares the EventSystem. Attach to a "HUD" object.
 /// </summary>
 public class HUD : MonoBehaviour
 {
@@ -50,6 +51,9 @@ public class HUD : MonoBehaviour
     DepthOfField _dof;
     float _focus;
 
+    /// <summary>First-person walk mode: the centre crosshair aims. False on the 2.5D stage.</summary>
+    static bool WalkMode => FrameLockView.Instance != null && !FrameLockView.Instance.IsActive;
+    /// <summary>First-person frame-lock mode (L). False on the 2.5D stage, which has no FrameLockView.</summary>
     static bool FrameLocked => FrameLockView.Instance != null && FrameLockView.Instance.IsActive;
 
     // The controls panel's two columns. A row with a null action is a section heading, coloured like the
@@ -58,23 +62,20 @@ public class HUD : MonoBehaviour
     {
         new (string, string)[]
         {
-            ("<color=#c3c7cf>Walk mode</color>", null),
-            ("W A S D", "walk (S resizes when selected)"),
-            ("Shift + W", "sprint"),
-            ("Ctrl", "crouch while held"),
-            ("Mouse", "look around, aim with the crosshair"),
+            ("<color=#8fd3ff>Parts bar and view</color>", null),
+            ("Cursor to left edge", "slide the parts bar out"),
+            ("Drag a part out (LMB)", "drop it on the stage where you release"),
+            ("Release over the bar", "put a loose part back"),
+            ("PIN (top of the bar)", "keep the bar open"),
+            ("F", "frame the whole set again"),
+            ("M", "show or hide the top view (depth)"),
             ("", ""),
-            ("<color=#3ddc84>Frame-lock mode</color>", null),
-            ("L", "lock the view on the whole set / walk again"),
-            ("Mouse", "aim with the cursor (character stays put)"),
-            ("Hold LMB", "slide the part over what is under the cursor"),
-            ("Shift + mouse, wheel", "lift or lower the part while dragging"),
-            ("", ""),
-            ("<color=#ff1493>Select and carry</color>", null),
-            ("Right-click", "select what you aim at"),
+            ("<color=#ff1493>Select and drag</color>", null),
+            ("Right-click", "select the part under the cursor"),
             ("Right-click", "deselect: again, or on empty space"),
-            ("Hold LMB", "carry the selected object"),
-            ("Scroll wheel", "carry distance, 0.8 to 10 m (walk mode)"),
+            ("Hold LMB + mouse", "drag the selected part (left/right, up/down)"),
+            ("Wheel while dragging", "push it away or pull it nearer"),
+            ("Hold Z + LMB, mouse up/down", "move it nearer or farther"),
         },
         new (string, string)[]
         {
@@ -94,7 +95,7 @@ public class HUD : MonoBehaviour
             ("Backspace", "back to the original size"),
             ("", ""),
             ("<color=#8fd3ff>Assemble</color>", null),
-            ("Carry or X/Y/Z drag", "matching parts snap along the guide line"),
+            ("Drag or X/Y/Z drag", "matching parts snap along the guide line"),
             ("F9", "split the last assembly (testing)"),
             ("", ""),
             ("<color=#8d929b>Menu</color>", null),
@@ -142,8 +143,8 @@ public class HUD : MonoBehaviour
         if (InputBridge.ControlsPressed()) ToggleControls(); // works while paused too
         if (IsPaused || interactor == null) return;
 
-        bool locked = FrameLocked;
-        if (_crosshair != null && _crosshair.activeSelf == locked) _crosshair.SetActive(!locked);
+        bool walk = WalkMode, locked = FrameLocked;
+        if (_crosshair != null && _crosshair.activeSelf != walk) _crosshair.SetActive(walk);
         if (_frameLockUi != null && _frameLockUi.activeSelf != locked) _frameLockUi.SetActive(locked);
         RefreshPrompt();
         RefreshInfo();
@@ -163,10 +164,16 @@ public class HUD : MonoBehaviour
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
         }
-        else
+        else if (FrameLockView.Instance != null)
         {
             // Back to the current view mode's cursor: locked when walking, free in frame-lock mode.
             FrameLockView.ApplyCursorState();
+        }
+        else
+        {
+            // The 2.5D stage: the cursor is always visible and free.
+            Cursor.lockState = CursorLockMode.None;
+            Cursor.visible = true;
         }
     }
 
@@ -182,7 +189,10 @@ public class HUD : MonoBehaviour
         Pickable selected = HighlightManager.Instance != null ? HighlightManager.Instance.Selected : null;
         string axis = interactor.ActiveAxis.ToString();
         bool locked = FrameLocked;
-        if (interactor.Held != null && locked)
+        bool stage = interactor.StageMode;
+        if (interactor.Held != null && stage)
+            _prompt.text = "Move the mouse to drag it, scroll to push it away or pull it nearer\nRelease LMB to drop, over the parts bar to put it back";
+        else if (interactor.Held != null && locked)
             _prompt.text = $"Move the mouse to slide it, Shift + mouse or scroll to lift ({interactor.Lift:0.00} m)\nRelease LMB to drop, RMB to deselect";
         else if (interactor.Held != null)
             _prompt.text = $"Scroll: hold distance {interactor.holdDistance:0.0} m\nRelease LMB to drop, RMB to deselect";
@@ -190,6 +200,8 @@ public class HUD : MonoBehaviour
             _prompt.text = "Hold S: press +/- or scroll to resize\nAdd X, Y or Z to resize along one axis. 1/2/3 = 100/50/25%, Backspace = original";
         else if (interactor.IsScaling)
             _prompt.text = $"Hold S + {axis}: press +/- or scroll to resize along {axis}";
+        else if (selected != null && interactor.ActiveAxis == Axis.Z && stage)
+            _prompt.text = "Hold Z: LMB drag up/down to move nearer or farther, RMB drag to rotate, Q/E to turn 15°";
         else if (selected != null && interactor.ActiveAxis != Axis.None)
             _prompt.text = $"Hold {axis}: LMB drag to move, RMB drag to rotate, Q/E to turn 15°";
         else if (interactor.IsRotating)
@@ -202,6 +214,10 @@ public class HUD : MonoBehaviour
             _prompt.text = "RMB to select, hold LMB to move";
         else if (selected != null)
             _prompt.text = "Hold X/Y/Z for axis tools, S to resize, R + RMB or Q/E to rotate\nRMB on empty space to deselect";
+        else if (stage && PartTray.IsPointerOver)
+            _prompt.text = "Drag a part out onto the stage";
+        else if (stage)
+            _prompt.text = "Move the cursor to the left edge for the parts bar. F frames the set, M shows the top view";
         else if (locked)
             _prompt.text = "Point at a part with the cursor. L to walk again";
         else
@@ -223,18 +239,25 @@ public class HUD : MonoBehaviour
     {
         if (_info == null) return;
         var sb = new System.Text.StringBuilder();
-        if (interactor.Target != null && interactor.TargetDistance >= 0f)
+        bool stage = interactor.StageMode;
+        if (interactor.Target != null && stage)
+            sb.Append(interactor.Target.name).Append('\n');
+        else if (interactor.Target != null && interactor.TargetDistance >= 0f)
             sb.Append(interactor.Target.name).Append("  <b>").Append(interactor.TargetDistance.ToString("0.0")).Append(" m</b>\n");
         Pickable selected = HighlightManager.Instance != null ? HighlightManager.Instance.Selected : null;
         if (selected != null)
             sb.Append("Size <b>").Append(selected.SizePercent.ToString("0")).Append("%</b>\n");
-        sb.Append("Reach ").Append(interactor.CurrentReach.ToString("0.#")).Append(" m");
-        _info.text = sb.ToString();
+        if (!stage) sb.Append("Reach ").Append(interactor.CurrentReach.ToString("0.#")).Append(" m");
+        _info.text = sb.ToString().TrimEnd('\n');
     }
 
     void RefreshFocus()
     {
         if (_dof == null || playerCamera == null) return;
+        // An orthographic view (the 2.5D stage) has no focal depth: blur would only soften the parts.
+        bool perspective = !playerCamera.orthographic;
+        if (_dof.active != perspective) _dof.active = perspective;
+        if (!perspective) return;
 
         float target = defaultFocusDistance;
         if (interactor.Target != null)
@@ -284,8 +307,8 @@ public class HUD : MonoBehaviour
         // Context prompt near the bottom of the screen.
         _prompt = MakeText(root, "Prompt", new Vector2(0.5f, 0.12f), new Vector2(1100f, 120f), Vector2.zero, 26, TextAnchor.UpperCenter);
 
-        // Distance, size and reach readout in the bottom-right corner.
-        _info = MakeText(root, "Info", new Vector2(1f, 0f), new Vector2(420f, 90f), new Vector2(-24f, 20f), 20, TextAnchor.LowerRight);
+        // Target, size (and reach) readout in the top-right corner, clear of the top-down mini view below it.
+        _info = MakeText(root, "Info", new Vector2(1f, 1f), new Vector2(420f, 90f), new Vector2(-24f, -20f), 20, TextAnchor.UpperRight);
         _info.color = new Color(1f, 1f, 1f, 0.7f);
 
         // Reminder in the bottom-left corner.
@@ -440,6 +463,11 @@ public class HUD : MonoBehaviour
         t.alignment = align;
         t.color = new Color(1f, 1f, 1f, 0.9f);
         t.text = "";
+        t.raycastTarget = false; // text never takes clicks, so it cannot block the scene or the parts bar
+        // A soft dark edge keeps white text readable over the light work planes.
+        var outline = rt.gameObject.AddComponent<Outline>();
+        outline.effectColor = new Color(0f, 0f, 0f, 0.6f);
+        outline.effectDistance = new Vector2(1.2f, -1.2f);
         return t;
     }
 

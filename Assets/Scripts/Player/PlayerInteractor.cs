@@ -1,22 +1,31 @@
 using UnityEngine;
+using UnityEngine.EventSystems;
 
 /// <summary>What the first-person hands are doing. Set by PlayerInteractor, shown by HandController.</summary>
 public enum HandState { Idle, Targeting, Selected, Holding, AxisMoving, Rotating, Scaling }
 
 /// <summary>
-/// Targeting and every way the player handles items, in both view modes (see FrameLockView):
-/// walk mode aims with the screen centre, frame-lock mode (L) aims and drags with the mouse cursor.
+/// Targeting and every way the user handles items. Without a PlayerController (the 2.5D stage) it always aims and
+/// drags with the mouse cursor through the fixed stage camera: a grab slides the item on a plane facing the camera
+/// through its centre (X and Y move, Z stays; the wheel or Z + drag changes Z), collision-checked by
+/// Pickable.TryTranslate. With a PlayerController it keeps the first-person modes (see FrameLockView): walk mode aims
+/// with the screen centre, frame-lock mode (L) aims and drags with the cursor over the surface under it.
 /// RMB select / deselect, LMB grab-and-drag of the selected item, R + RMB free rotation, Q / E 15 degree turns,
 /// hold X / Y / Z for axis moves (LMB drag) and axis rotation (RMB drag), hold S for resizing with + / - or the
-/// wheel, 1 / 2 / 3 size presets and Backspace to reset the size, the axis gizmo, the hover outline and the wheel
-/// hold distance. It also publishes HandState and ReachTarget for HandController, which alone poses the hands.
-/// Attach to the Player root next to PlayerController. Needs a HighlightManager in the scene.
+/// wheel, 1 / 2 / 3 size presets and Backspace to reset the size, the axis gizmo and the hover outline. Clicks on UI
+/// (the parts tray, menus) never reach items. It also publishes HandState and ReachTarget for HandController.
+/// Attach to an "Interaction" object (or the Player root next to PlayerController). Needs a HighlightManager.
 /// </summary>
 public class PlayerInteractor : MonoBehaviour
 {
     [Header("References")]
+    [Tooltip("Optional first-person character. Empty: the 2.5D stage, aiming with the cursor at all times.")]
     public PlayerController player;
+    [Tooltip("Camera that aims. Empty: the player's camera, else the StageCamera, else Camera.main.")]
     public Camera playerCamera;
+    [Tooltip("Walls, floor and furniture items cannot pass through, used when there is no PlayerController " +
+             "(the Player and Pickable layers are always left out).")]
+    public LayerMask obstacleMask = ~0;
 
     [Header("Targeting")]
     [Tooltip("Maximum aiming distance in metres in walk mode. Frame-lock mode reaches the whole framed area instead.")]
@@ -42,6 +51,10 @@ public class PlayerInteractor : MonoBehaviour
     public Vector2 holdOffset = new Vector2(0.18f, -0.12f);
     [Tooltip("Gap kept between a held item and any surface it stops against (metres).")]
     public float skin = 0.02f;
+
+    [Header("Stage drag (no PlayerController)")]
+    [Tooltip("Metres the held item moves toward or away from the camera (Z) per wheel notch.")]
+    public float dragWheelStep = 0.1f;
 
     [Header("Rotate")]
     [Tooltip("Degrees the selected item turns per pixel of mouse movement (R + RMB, and axis rotation).")]
@@ -78,10 +91,21 @@ public class PlayerInteractor : MonoBehaviour
     public HandState HandState { get; private set; }
     /// <summary>World point the hand reaches toward (centre of the item being handled or aimed at), or null.</summary>
     public Vector3? ReachTarget { get; private set; }
-    /// <summary>Frame-lock mode: aiming and dragging follow the mouse cursor instead of the screen centre.</summary>
-    public bool FrameLocked => _view != null && _view.IsActive;
-    /// <summary>Aiming distance this frame: reach in walk mode, the whole framed area in frame-lock mode.</summary>
-    public float CurrentReach => FrameLocked ? Mathf.Max(reach, _view.FrameReach) : reach;
+    /// <summary>No PlayerController: the fixed 2.5D stage camera, cursor aiming and the plane drag.</summary>
+    public bool StageMode => player == null;
+    /// <summary>Aiming and dragging follow the mouse cursor instead of the screen centre: always on the stage,
+    /// in frame-lock mode (FrameLockView) with a player.</summary>
+    public bool FrameLocked => StageMode || (_view != null && _view.IsActive);
+    /// <summary>Aiming distance this frame: reach in walk mode, the whole framed area otherwise.</summary>
+    public float CurrentReach =>
+        StageMode ? Mathf.Max(reach, playerCamera != null ? playerCamera.farClipPlane : reach)
+        : FrameLocked ? Mathf.Max(reach, _view.FrameReach) : reach;
+    /// <summary>Walls, floor and furniture that items cannot pass through (never the Player or Pickable layers).</summary>
+    public LayerMask ObstacleMask => _obstacleMask;
+    /// <summary>The point the held item is being moved toward this frame (its target centre), or its centre.</summary>
+    public Vector3 HoldPoint { get; private set; }
+    /// <summary>The cursor is over UI (the parts tray, a menu): clicks and hovering do not reach items.</summary>
+    public bool PointerOverUI { get; private set; }
     /// <summary>Metres from the camera to the aimed-at point on the target, or -1 when nothing is targeted.</summary>
     public float TargetDistance { get; private set; } = -1f;
     /// <summary>The mouse is dragging the selected item this frame (carrying, rotating or an axis drag).</summary>
@@ -119,20 +143,39 @@ public class PlayerInteractor : MonoBehaviour
 
     // Frame-lock drag: the item slides over whatever surface is under the cursor (see FrameLockHoldPoint).
     Vector3 _dragOffset;      // horizontal offset from the surface point under the cursor to the item's centre
+                              // (stage drag: in-plane offset from the cursor's point on the drag plane)
     Vector3 _dragSurface;     // surface point under the cursor, last frame it was sampled
     float _lift;              // metres above that surface
 
     void Awake()
     {
         if (player == null) player = GetComponent<PlayerController>();
-        if (playerCamera == null) playerCamera = player.playerCamera;
+        ResolveCamera();
         _rayMask = ~LayerMask.GetMask("Player");
-        _obstacleMask = player.obstacleMask & ~LayerMask.GetMask("Player", "Pickable");
+        LayerMask obstacles = player != null ? player.obstacleMask : obstacleMask;
+        _obstacleMask = obstacles & ~LayerMask.GetMask("Player", "Pickable");
         _pickableMask = LayerMask.GetMask("Pickable");
         _blockMask = _obstacleMask | _pickableMask;
-        _gizmo = AxisGizmo.Create(playerCamera, gizmoScreenSize, xAxisColor, yAxisColor, zAxisColor, activeAxisColor);
+        if (playerCamera != null)
+            _gizmo = AxisGizmo.Create(playerCamera, gizmoScreenSize, xAxisColor, yAxisColor, zAxisColor, activeAxisColor);
+        else
+            Debug.LogWarning("PlayerInteractor: no camera found (player, StageCamera or Camera.main).", this);
         _view = GetComponent<FrameLockView>();
-        if (_view == null) _view = gameObject.AddComponent<FrameLockView>();
+        // The walk / frame-lock switch belongs to the first-person character only.
+        if (_view == null && player != null) _view = gameObject.AddComponent<FrameLockView>();
+    }
+
+    /// <summary>playerCamera, else the player's camera, else the StageCamera's, else Camera.main.</summary>
+    void ResolveCamera()
+    {
+        if (playerCamera != null) return;
+        if (player != null) playerCamera = player.playerCamera;
+        if (playerCamera == null)
+        {
+            var stage = FindAnyObjectByType<StageCamera>();
+            if (stage != null) playerCamera = stage.GetComponent<Camera>();
+        }
+        if (playerCamera == null) playerCamera = Camera.main;
     }
 
     void Start()
@@ -153,10 +196,16 @@ public class PlayerInteractor : MonoBehaviour
             StopEditing();
             return;
         }
+        if (playerCamera == null)
+        {
+            ResolveCamera();
+            if (playerCamera == null) return;
+        }
         float dt = Time.deltaTime;
         HighlightManager selection = HighlightManager.Instance;
         Pickable selected = selection != null ? selection.Selected : null;
         Vector2 mouse = InputBridge.Look();
+        PointerOverUI = FrameLocked && IsPointerOverUI();
 
         UpdateTarget();
         UpdateActiveAxis();
@@ -196,20 +245,32 @@ public class PlayerInteractor : MonoBehaviour
             UpdateSizePresets(selected);
         }
 
-        player.LookLocked = IsRotating || (axisMode && (InputBridge.GrabHeld() || InputBridge.RotateMouseHeld()));
-        player.MovementLocked = IsScaling; // S doubles as walk-back, so walking pauses while resizing
+        if (player != null)
+        {
+            player.LookLocked = IsRotating || (axisMode && (InputBridge.GrabHeld() || InputBridge.RotateMouseHeld()));
+            player.MovementLocked = IsScaling; // S doubles as walk-back, so walking pauses while resizing
+        }
         SetManipulated(IsRotating || axisMove || axisRotate || IsScaling ? selected : null);
 
         // Only the selected item may move, so deselecting the held item also drops it.
         if (Held != null && (Held != selected || !InputBridge.GrabHeld()))
             EndGrab();
-        if (Held == null && !IsRotating && !axisMode && !IsScaling && Target != null && Target == selected && InputBridge.GrabPressed())
+        if (Held == null && !IsRotating && !axisMode && !IsScaling && Target != null && Target == selected &&
+            !PointerOverUI && InputBridge.GrabPressed())
             BeginGrab(Target);
 
         if (Held != null)
         {
-            Vector3 holdPoint = FrameLocked ? FrameLockHoldPoint(mouse) : WalkHoldPoint();
-            MoveHeldItem(dt, holdPoint);
+            if (StageMode)
+            {
+                MoveOnDragPlane(dt);
+            }
+            else
+            {
+                Vector3 holdPoint = FrameLocked ? FrameLockHoldPoint(mouse) : WalkHoldPoint();
+                HoldPoint = holdPoint;
+                MoveHeldItem(dt, holdPoint);
+            }
         }
 
         IsDragging = Held != null || IsRotating || axisMove || axisRotate;
@@ -255,9 +316,23 @@ public class PlayerInteractor : MonoBehaviour
         _pendingRotation = Quaternion.identity;
         _rightClickPending = false;
         _axisRotateDrag = false;
-        player.LookLocked = false;
-        player.MovementLocked = false;
+        if (player != null)
+        {
+            player.LookLocked = false;
+            player.MovementLocked = false;
+        }
         SetManipulated(null);
+    }
+
+    /// <summary>
+    /// The cursor is over a UI element that takes clicks: the parts tray (PartTray) or any raycast-target graphic
+    /// of a menu. Plain HUD text does not count.
+    /// </summary>
+    static bool IsPointerOverUI()
+    {
+        if (PartTray.BlocksScene) return true;
+        EventSystem events = EventSystem.current;
+        return events != null && events.IsPointerOverGameObject();
     }
 
     /// <summary>The aiming ray: through the screen centre in walk mode, through the mouse cursor in frame-lock mode.</summary>
@@ -282,6 +357,10 @@ public class PlayerInteractor : MonoBehaviour
         if (Held != null)
         {
             distance = Vector3.Distance(ray.origin, Held.Center);
+        }
+        else if (PointerOverUI)
+        {
+            found = null; // nothing behind the tray or a menu is aimed at
         }
         else
         {
@@ -327,7 +406,7 @@ public class PlayerInteractor : MonoBehaviour
     /// </summary>
     void HandleRightButton(HighlightManager selection, bool axisMode, Vector2 mouse)
     {
-        if (InputBridge.SelectPressed())
+        if (InputBridge.SelectPressed() && !PointerOverUI)
         {
             if (axisMode)
             {
@@ -469,12 +548,27 @@ public class PlayerInteractor : MonoBehaviour
         return screenStep.magnitude >= reference * MinAxisScreenFraction;
     }
 
-    /// <summary>Mouse movement projected onto the axis's screen direction, converted to metres along the axis.</summary>
+    /// <summary>
+    /// Mouse movement projected onto the axis's screen direction, converted to metres along the axis. An axis that
+    /// points along the view (e.g. Z with the stage camera looking straight at the wall) has no screen direction:
+    /// vertical mouse movement pushes the item away (up) or pulls it nearer (down) instead.
+    /// </summary>
     Vector3 AxisTranslation(Pickable item, Axis axis, Vector2 mouse)
     {
         Vector3 dir = AxisDirection(item, axis);
-        if (!AxisOnScreen(item, dir, out Vector2 step)) return Vector3.zero;
-        return dir * (Vector2.Dot(mouse, step) / step.sqrMagnitude);
+        if (AxisOnScreen(item, dir, out Vector2 step))
+            return dir * (Vector2.Dot(mouse, step) / step.sqrMagnitude);
+        float facing = Vector3.Dot(dir, playerCamera.transform.forward) >= 0f ? 1f : -1f;
+        return dir * (mouse.y * MetresPerPixel(item.Center) * facing);
+    }
+
+    /// <summary>World metres one screen pixel covers at a point (exact for the orthographic stage camera).</summary>
+    float MetresPerPixel(Vector3 at)
+    {
+        float height = Mathf.Max(1f, playerCamera.pixelHeight);
+        if (playerCamera.orthographic) return playerCamera.orthographicSize * 2f / height;
+        float depth = Mathf.Max(0.01f, Vector3.Dot(at - playerCamera.transform.position, playerCamera.transform.forward));
+        return 2f * depth * Mathf.Tan(playerCamera.fieldOfView * 0.5f * Mathf.Deg2Rad) / height;
     }
 
     /// <summary>
@@ -564,10 +658,73 @@ public class PlayerInteractor : MonoBehaviour
         Held = item;
         holdDistance = Mathf.Clamp(Vector3.Distance(playerCamera.transform.position, item.Center),
                                    minHoldDistance, maxHoldDistance);
-        if (FrameLocked) BeginFrameLockDrag(item);
+        if (StageMode) BeginStageDrag(item);
+        else if (FrameLocked) BeginFrameLockDrag(item);
+        HoldPoint = item.Center;
         _blocked = false;
-        player.IsHoldingItem = true;
+        if (player != null) player.IsHoldingItem = true;
         item.NotifyGrabbed();
+    }
+
+    // ---------- Stage drag (no PlayerController) ----------
+
+    /// <summary>
+    /// The drag plane faces the camera (normal = camera forward) and passes through the item's centre. Remembers the
+    /// offset from the cursor's point on that plane to the centre, so the item does not jump when the drag begins.
+    /// </summary>
+    void BeginStageDrag(Pickable item)
+    {
+        _dragOffset = DragPlanePoint(item.Center, out Vector3 point) ? item.Center - point : Vector3.zero;
+    }
+
+    /// <summary>Where the cursor ray meets the plane facing the camera through planePoint. False if it misses.</summary>
+    bool DragPlanePoint(Vector3 planePoint, out Vector3 point)
+    {
+        Ray ray = AimRay();
+        var plane = new Plane(playerCamera.transform.forward, planePoint);
+        if (plane.Raycast(ray, out float enter))
+        {
+            point = ray.GetPoint(enter);
+            return true;
+        }
+        point = planePoint;
+        return false;
+    }
+
+    /// <summary>
+    /// Stage drag: the wheel moves the item toward (down) or away from (up) the camera, then the item follows the cursor
+    /// across its drag plane with weight-based lag. Every move is a TryTranslate, so it stops at the floor, the wall
+    /// and other items; a blocked move still slides along the free screen axis (e.g. along the floor).
+    /// </summary>
+    void MoveOnDragPlane(float dt)
+    {
+        Transform cam = playerCamera.transform;
+        float wheel = InputBridge.Wheel();
+        if (Mathf.Abs(wheel) > 0.001f)
+            Held.TryTranslate(cam.forward * (wheel * dragWheelStep), _blockMask);
+
+        Vector3 current = Held.Center;
+        if (!DragPlanePoint(current, out Vector3 point)) return;
+        Vector3 target = point + _dragOffset;
+        target -= cam.forward * Vector3.Dot(target - current, cam.forward); // stay on the plane: Z is fixed
+        HoldPoint = target;
+
+        float k = 1f - Mathf.Exp(-Held.FollowSpeed * dt);
+        Vector3 delta = (target - current) * k;
+        if (delta.sqrMagnitude < 1e-10f) return;
+
+        bool free = Held.TryTranslate(delta, _blockMask);
+        if (!free)
+        {
+            // Slide: what is left of the move, one screen axis at a time.
+            Vector3 left = delta - (Held.Center - current);
+            Held.TryTranslate(cam.right * Vector3.Dot(left, cam.right), _blockMask);
+            Held.TryTranslate(cam.up * Vector3.Dot(left, cam.up), _blockMask);
+        }
+
+        // Collision feedback fires on the first contact frame only.
+        if (!free && !_blocked) Held.NotifyCollided(delta.magnitude / Mathf.Max(dt, 0.0001f));
+        _blocked = !free;
     }
 
     /// <summary>Walk mode: the hold point sits in front of the camera at the hold distance; the wheel changes it.</summary>
@@ -653,8 +810,8 @@ public class PlayerInteractor : MonoBehaviour
         // The item keeps its current position: nothing else moves it.
         Pickable item = Held;
         Held = null;
-        player.IsHoldingItem = false;
-        item.NotifyReleased();
+        if (player != null) player.IsHoldingItem = false;
+        if (item != null) item.NotifyReleased();
     }
 
     /// <summary>
@@ -699,7 +856,7 @@ public class PlayerInteractor : MonoBehaviour
         {
             float impact = dist / Mathf.Max(dt, 0.0001f);
             Held.NotifyCollided(impact);
-            player.AddShake(Mathf.Clamp01(impact / 3f) * 0.6f);
+            if (player != null) player.AddShake(Mathf.Clamp01(impact / 3f) * 0.6f);
         }
         _blocked = hitNow;
     }

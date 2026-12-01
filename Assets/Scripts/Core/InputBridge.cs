@@ -6,9 +6,10 @@ using UnityEngine.InputSystem;
 /// <summary>
 /// Thin wrapper so gameplay scripts never touch a specific input backend.
 /// Uses the new Input System when it is enabled, otherwise the legacy Input Manager.
-/// Keys: WASD move, Shift sprint, Ctrl crouch, RMB select, LMB move selected, R + RMB rotate selected,
-/// X/Y/Z axis tools, S + (+/-) or S + wheel resize, 1/2/3 size presets, Backspace size reset, Q/E 15 degree turns,
-/// wheel distance, L frame-lock view, Space jump (when enabled), Esc pause, F1 controls.
+/// Keys: RMB select, LMB move selected, R + RMB rotate selected, X/Y/Z axis tools, S + (+/-) or S + wheel resize,
+/// 1/2/3 size presets, Backspace size reset, Q/E 15 degree turns, wheel depth while dragging, F re-frame the stage
+/// camera, M top-down mini view, Esc pause, F1 controls. The walk-mode keys (WASD, Shift, Ctrl, Space, L) stay for
+/// PlayerController and FrameLockView, which are no longer in the 2.5D scene.
 /// </summary>
 public static class InputBridge
 {
@@ -181,6 +182,36 @@ public static class InputBridge
         return Keyboard.current != null && Keyboard.current.lKey.wasPressedThisFrame;
 #else
         return Input.GetKeyDown(KeyCode.L);
+#endif
+    }
+
+    /// <summary>F pressed this frame: the stage camera frames the assembly area and the placed parts again.</summary>
+    public static bool ReframePressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.fKey.wasPressedThisFrame;
+#else
+        return Input.GetKeyDown(KeyCode.F);
+#endif
+    }
+
+    /// <summary>M pressed this frame: show or hide the top-down mini view.</summary>
+    public static bool MiniViewTogglePressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.mKey.wasPressedThisFrame;
+#else
+        return Input.GetKeyDown(KeyCode.M);
+#endif
+    }
+
+    /// <summary>Left mouse button released this frame (ends a drag out of the parts tray).</summary>
+    public static bool GrabReleased()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Mouse.current != null && Mouse.current.leftButton.wasReleasedThisFrame;
+#else
+        return Input.GetMouseButtonUp(0);
 #endif
     }
 

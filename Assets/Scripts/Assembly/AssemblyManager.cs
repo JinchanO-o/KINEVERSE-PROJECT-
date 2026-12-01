@@ -104,6 +104,18 @@ public class AssemblyManager : MonoBehaviour
     public AssemblyTemplate Template { get; private set; }
     public IReadOnlyList<AssemblyUnit> Units => _units;
 
+    /// <summary>Fires once when setup has finished: groups are split and every loose piece is bound (see LoosePieces).</summary>
+    public event System.Action PiecesReady;
+    /// <summary>True once setup has finished and LoosePieces is filled.</summary>
+    public bool IsReady { get; private set; }
+    /// <summary>
+    /// The grabbable units as they were right after setup: one per loose piece or pre-assembled group, in binding order.
+    /// A unit's entry turns null once it is merged into a group. Hidden (inactive) units are ignored by snapping, hints
+    /// and ghosts.
+    /// </summary>
+    public IReadOnlyList<Pickable> LoosePieces => _loosePieces;
+    readonly List<Pickable> _loosePieces = new List<Pickable>();
+
     /// <summary>A possible snap of the moving unit onto a partner, measured this frame.</summary>
     class Candidate
     {
@@ -198,6 +210,10 @@ public class AssemblyManager : MonoBehaviour
         BindPieces();
         CheckScales();
         ShowTemplate();
+
+        foreach (AssemblyUnit unit in _units) _loosePieces.Add(unit.Pickable);
+        IsReady = true;
+        PiecesReady?.Invoke();
     }
 
     void Update()
@@ -600,7 +616,7 @@ public class AssemblyManager : MonoBehaviour
         Candidate best = null;
         foreach (AssemblyUnit partner in _units)
         {
-            if (partner == mover || partner.Busy || partner.Recipe != recipe) continue;
+            if (partner == mover || partner.Busy || partner.Recipe != recipe || !partner.gameObject.activeInHierarchy) continue;
             foreach (AssemblyRecipe.Joint joint in recipe.joints)
             {
                 if (!JointSides(mover, partner, joint, out int mine, out int theirs, out float side)) continue;
@@ -741,7 +757,7 @@ public class AssemblyManager : MonoBehaviour
         if (Time.time < _nextHintTime || mover.Busy) return;
         foreach (AssemblyUnit other in _units)
         {
-            if (other == mover || other.Busy || (best != null && best.partner == other)) continue;
+            if (other == mover || other.Busy || (best != null && best.partner == other) || !other.gameObject.activeInHierarchy) continue;
             if (StageRelated(mover, other)) continue; // not a wrong part, just an early one: StageHint explains it
             float near = contactDistance * Mathf.Min(mover.Size, other.Size);
             if (Gap(mover, other, near) > near) continue;
@@ -791,7 +807,7 @@ public class AssemblyManager : MonoBehaviour
         float bestDistance = float.MaxValue;
         foreach (AssemblyUnit other in _units)
         {
-            if (other == mover || other.Busy) continue;
+            if (other == mover || other.Busy || !other.gameObject.activeInHierarchy) continue;
             if (!TryJoint(mover, other, out var j, out var a, out var b, out float s)) continue;
             float d = Vector3.Distance(mover.Pickable.Center, other.Pickable.Center);
             if (d >= bestDistance) continue;
@@ -893,7 +909,7 @@ public class AssemblyManager : MonoBehaviour
         Candidate nearest = null;
         foreach (AssemblyUnit partner in _units)
         {
-            if (partner == mover || partner.Busy || partner.Recipe != recipe) continue;
+            if (partner == mover || partner.Busy || partner.Recipe != recipe || !partner.gameObject.activeInHierarchy) continue;
             foreach (AssemblyRecipe.Joint joint in recipe.joints)
             {
                 if (!JointSides(mover, partner, joint, out int mine, out int theirs, out float side)) continue;
@@ -1052,13 +1068,8 @@ public class AssemblyManager : MonoBehaviour
         ShowCorridor(null);
     }
 
-    /// <summary>Where PlayerInteractor carries the held item: in front of the camera at the hold distance and offset.</summary>
-    Vector3 HoldPoint()
-    {
-        Transform cam = interactor.playerCamera.transform;
-        return cam.position + cam.forward * interactor.holdDistance
-             + cam.right * interactor.holdOffset.x + cam.up * interactor.holdOffset.y;
-    }
+    /// <summary>Where PlayerInteractor is carrying the held item this frame (see PlayerInteractor.HoldPoint).</summary>
+    Vector3 HoldPoint() => interactor.HoldPoint;
 
     // ---------- Unfinished stages ----------
 
@@ -1071,7 +1082,7 @@ public class AssemblyManager : MonoBehaviour
         if (Time.time < _nextHintTime) return;
         foreach (AssemblyUnit other in _units)
         {
-            if (other == mover || other.Busy || !StageRelated(mover, other)) continue;
+            if (other == mover || other.Busy || !StageRelated(mover, other) || !other.gameObject.activeInHierarchy) continue;
             float near = stageHintDistance * Mathf.Max(mover.Length, other.Length);
             if (Gap(mover, other, near) > near) continue;
 
@@ -1511,7 +1522,7 @@ public class AssemblyManager : MonoBehaviour
             {
                 foreach (AssemblyUnit u in _units)
                 {
-                    if (u.Recipe != recipe || u.Busy) continue;
+                    if (u.Recipe != recipe || u.Busy || !u.gameObject.activeInHierarchy) continue;
                     if (ghostMode == GhostMode.AfterFirstSnap && u.Slots.Count < 2) continue;
                     if (anchor == null || u.Slots.Count > anchor.Slots.Count) anchor = u;
                 }
@@ -1595,9 +1606,9 @@ public class AssemblyManager : MonoBehaviour
 
     // ---------- Helpers ----------
 
-    /// <summary>Walls, floor and furniture (the player's obstacles), without the player and the items.</summary>
+    /// <summary>Walls, floor and furniture (the interactor's obstacles), without the player and the items.</summary>
     LayerMask ObstacleMask =>
-        (interactor != null && interactor.player != null ? interactor.player.obstacleMask : (LayerMask)Physics.DefaultRaycastLayers)
+        (interactor != null ? interactor.ObstacleMask : (LayerMask)Physics.DefaultRaycastLayers)
         & ~LayerMask.GetMask("Player", "Pickable");
 
     static Vector3 AxisVector(Axis axis) =>
