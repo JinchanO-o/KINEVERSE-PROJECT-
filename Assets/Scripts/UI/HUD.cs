@@ -8,8 +8,10 @@ using UnityEngine.InputSystem.UI;
 #endif
 
 /// <summary>
-/// Screen UI and post-processing: centre crosshair, context prompt, pause menu (Esc),
-/// vignette, and subtle depth of field that focuses on the targeted item.
+/// Screen UI and post-processing: centre crosshair (walk mode), frame-lock label and border (L), context prompt,
+/// distance and size readout, pause menu (Esc), controls panel (F1), vignette, and subtle depth of field that
+/// focuses on the targeted item. Pausing frees the cursor; resuming gives it back to the current view mode
+/// (FrameLockView), so frame-lock mode keeps its visible cursor.
 /// Builds its own Canvas, EventSystem and Volume at runtime. Attach to a "HUD" object.
 /// </summary>
 public class HUD : MonoBehaviour
@@ -33,11 +35,22 @@ public class HUD : MonoBehaviour
     static string s_message;
     static float s_messageUntil;
 
+    [Header("Frame lock")]
+    [Tooltip("Colour of the FRAME LOCK label and the screen border while the view is frame-locked (L).")]
+    public Color frameLockColor = new Color(0.24f, 0.86f, 0.52f, 0.9f);
+    [Tooltip("Width of the frame-lock screen border in reference pixels (1920 x 1080). 0 hides it.")]
+    public float frameLockBorder = 6f;
+
     Text _prompt;
+    Text _info;
+    GameObject _crosshair;
+    GameObject _frameLockUi;
     GameObject _pauseMenu;
     GameObject _controls;
     DepthOfField _dof;
     float _focus;
+
+    static bool FrameLocked => FrameLockView.Instance != null && FrameLockView.Instance.IsActive;
 
     // The controls panel's two columns. A row with a null action is a section heading, coloured like the
     // matching mode on the Lab Controls keymap page; ("", "") is a blank line.
@@ -45,31 +58,40 @@ public class HUD : MonoBehaviour
     {
         new (string, string)[]
         {
-            ("<color=#c3c7cf>Walk</color>", null),
+            ("<color=#c3c7cf>Walk mode</color>", null),
             ("W A S D", "walk (S resizes when selected)"),
             ("Shift + W", "sprint"),
             ("Ctrl", "crouch while held"),
-            ("Mouse", "look around"),
+            ("Mouse", "look around, aim with the crosshair"),
+            ("", ""),
+            ("<color=#3ddc84>Frame-lock mode</color>", null),
+            ("L", "lock the view on the whole set / walk again"),
+            ("Mouse", "aim with the cursor (character stays put)"),
+            ("Hold LMB", "slide the part over what is under the cursor"),
+            ("Shift + mouse, wheel", "lift or lower the part while dragging"),
             ("", ""),
             ("<color=#ff1493>Select and carry</color>", null),
-            ("Right-click", "select what the crosshair is on"),
+            ("Right-click", "select what you aim at"),
             ("Right-click", "deselect: again, or on empty space"),
             ("Hold LMB", "carry the selected object"),
-            ("Scroll wheel", "carry distance, 0.8 to 6 m"),
-            ("", ""),
-            ("<color=#ff6a13>Free rotate</color>", null),
-            ("Hold R, then RMB", "tumble the object with the mouse"),
+            ("Scroll wheel", "carry distance, 0.8 to 10 m (walk mode)"),
         },
         new (string, string)[]
         {
+            ("<color=#ff6a13>Rotate</color>", null),
+            ("Hold R, then RMB", "tumble the object with the mouse"),
+            ("Q / E", "turn 15° (about X/Y/Z while one is held)"),
+            ("", ""),
             ("<color=#f2c200>Axis tools</color>", null),
             ("", "gizmo: <color=#ff4d52>X red</color>, <color=#5b86ff>Y blue</color>, <color=#2ecc71>Z green</color>"),
             ("Hold X/Y/Z + LMB", "drag to move along that axis"),
             ("Hold X/Y/Z + RMB", "drag to rotate around it"),
             ("", ""),
             ("<color=#19c3c6>Resize</color>", null),
-            ("Hold S, + or −", "resize 5% per press, hold to repeat"),
-            ("Hold S + X/Y/Z, + or −", "resize along one axis"),
+            ("Hold S, + − or wheel", "resize 5% per step, hold to repeat"),
+            ("Hold S + X/Y/Z", "resize along one axis"),
+            ("1 / 2 / 3", "100% / 50% / 25% of the original size"),
+            ("Backspace", "back to the original size"),
             ("", ""),
             ("<color=#8fd3ff>Assemble</color>", null),
             ("Carry or X/Y/Z drag", "matching parts snap along the guide line"),
@@ -120,7 +142,11 @@ public class HUD : MonoBehaviour
         if (InputBridge.ControlsPressed()) ToggleControls(); // works while paused too
         if (IsPaused || interactor == null) return;
 
+        bool locked = FrameLocked;
+        if (_crosshair != null && _crosshair.activeSelf == locked) _crosshair.SetActive(!locked);
+        if (_frameLockUi != null && _frameLockUi.activeSelf != locked) _frameLockUi.SetActive(locked);
         RefreshPrompt();
+        RefreshInfo();
         RefreshFocus();
     }
 
@@ -132,8 +158,16 @@ public class HUD : MonoBehaviour
         if (_pauseMenu != null) _pauseMenu.SetActive(paused);
         Time.timeScale = paused ? 0f : 1f;
         AudioListener.pause = paused;           // silences ambience and footsteps
-        Cursor.lockState = paused ? CursorLockMode.None : CursorLockMode.Locked;
-        Cursor.visible = paused;
+        if (paused)
+        {
+            Cursor.lockState = CursorLockMode.None;
+            Cursor.visible = true;
+        }
+        else
+        {
+            // Back to the current view mode's cursor: locked when walking, free in frame-lock mode.
+            FrameLockView.ApplyCursorState();
+        }
     }
 
     void ToggleControls()
@@ -147,24 +181,29 @@ public class HUD : MonoBehaviour
     {
         Pickable selected = HighlightManager.Instance != null ? HighlightManager.Instance.Selected : null;
         string axis = interactor.ActiveAxis.ToString();
-        if (interactor.Held != null)
+        bool locked = FrameLocked;
+        if (interactor.Held != null && locked)
+            _prompt.text = $"Move the mouse to slide it, Shift + mouse or scroll to lift ({interactor.Lift:0.00} m)\nRelease LMB to drop, RMB to deselect";
+        else if (interactor.Held != null)
             _prompt.text = $"Scroll: hold distance {interactor.holdDistance:0.0} m\nRelease LMB to drop, RMB to deselect";
         else if (interactor.IsScaling && interactor.ActiveAxis == Axis.None)
-            _prompt.text = "Hold S: press +/- to resize\nAdd X, Y or Z to resize along one axis";
+            _prompt.text = "Hold S: press +/- or scroll to resize\nAdd X, Y or Z to resize along one axis. 1/2/3 = 100/50/25%, Backspace = original";
         else if (interactor.IsScaling)
-            _prompt.text = $"Hold S + {axis}: press +/- to resize along {axis}";
+            _prompt.text = $"Hold S + {axis}: press +/- or scroll to resize along {axis}";
         else if (selected != null && interactor.ActiveAxis != Axis.None)
-            _prompt.text = $"Hold {axis}: LMB drag to move, RMB drag to rotate";
+            _prompt.text = $"Hold {axis}: LMB drag to move, RMB drag to rotate, Q/E to turn 15°";
         else if (interactor.IsRotating)
             _prompt.text = "Move the mouse to rotate\nRelease R or RMB to stop";
         else if (interactor.RotateArmed)
             _prompt.text = "Hold RMB and move the mouse to rotate";
         else if (interactor.Target != null && interactor.Target == selected)
-            _prompt.text = "Hold LMB to move, R + RMB to rotate\nHold X/Y/Z for axis tools, S to resize, RMB to deselect";
+            _prompt.text = "Hold LMB to move, R + RMB or Q/E to rotate\nHold X/Y/Z for axis tools, S to resize, RMB to deselect";
         else if (interactor.Target != null)
             _prompt.text = "RMB to select, hold LMB to move";
         else if (selected != null)
-            _prompt.text = "Hold X/Y/Z for axis tools, S to resize, R + RMB to rotate\nRMB on empty space to deselect";
+            _prompt.text = "Hold X/Y/Z for axis tools, S to resize, R + RMB or Q/E to rotate\nRMB on empty space to deselect";
+        else if (locked)
+            _prompt.text = "Point at a part with the cursor. L to walk again";
         else
             _prompt.text = "";
 
@@ -179,6 +218,20 @@ public class HUD : MonoBehaviour
         s_messageUntil = Time.unscaledTime + seconds;
     }
 
+    /// <summary>Bottom-right readout: what is aimed at and how far, and the selected item's size.</summary>
+    void RefreshInfo()
+    {
+        if (_info == null) return;
+        var sb = new System.Text.StringBuilder();
+        if (interactor.Target != null && interactor.TargetDistance >= 0f)
+            sb.Append(interactor.Target.name).Append("  <b>").Append(interactor.TargetDistance.ToString("0.0")).Append(" m</b>\n");
+        Pickable selected = HighlightManager.Instance != null ? HighlightManager.Instance.Selected : null;
+        if (selected != null)
+            sb.Append("Size <b>").Append(selected.SizePercent.ToString("0")).Append("%</b>\n");
+        sb.Append("Reach ").Append(interactor.CurrentReach.ToString("0.#")).Append(" m");
+        _info.text = sb.ToString();
+    }
+
     void RefreshFocus()
     {
         if (_dof == null || playerCamera == null) return;
@@ -186,6 +239,8 @@ public class HUD : MonoBehaviour
         float target = defaultFocusDistance;
         if (interactor.Target != null)
             target = Vector3.Distance(playerCamera.transform.position, interactor.Target.Center);
+        else if (FrameLocked)
+            target = Vector3.Distance(playerCamera.transform.position, FrameLockView.Instance.FrameCenter);
 
         _focus = Mathf.Lerp(_focus, target, 1f - Mathf.Exp(-focusSpeed * Time.deltaTime));
         _dof.focusDistance.value = _focus;
@@ -222,9 +277,16 @@ public class HUD : MonoBehaviour
         MakeBar(crosshair, new Vector2(9f, 0f), new Vector2(8f, 2f));
         MakeBar(crosshair, new Vector2(0f, 9f), new Vector2(2f, 8f));
         MakeBar(crosshair, new Vector2(0f, -9f), new Vector2(2f, 8f));
+        _crosshair = crosshair.gameObject;
+
+        BuildFrameLockUi(root);
 
         // Context prompt near the bottom of the screen.
-        _prompt = MakeText(root, "Prompt", new Vector2(0.5f, 0.12f), new Vector2(900f, 120f), Vector2.zero, 26, TextAnchor.UpperCenter);
+        _prompt = MakeText(root, "Prompt", new Vector2(0.5f, 0.12f), new Vector2(1100f, 120f), Vector2.zero, 26, TextAnchor.UpperCenter);
+
+        // Distance, size and reach readout in the bottom-right corner.
+        _info = MakeText(root, "Info", new Vector2(1f, 0f), new Vector2(420f, 90f), new Vector2(-24f, 20f), 20, TextAnchor.LowerRight);
+        _info.color = new Color(1f, 1f, 1f, 0.7f);
 
         // Reminder in the bottom-left corner.
         Text hint = MakeText(root, "Controls Hint", new Vector2(0f, 0f), new Vector2(300f, 40f), new Vector2(24f, 20f), 20, TextAnchor.LowerLeft);
@@ -251,6 +313,45 @@ public class HUD : MonoBehaviour
         BuildControls(root);
     }
 
+    /// <summary>"FRAME LOCK (L)" label at the top and a thin coloured border around the screen, shown in frame-lock mode.</summary>
+    void BuildFrameLockUi(Transform root)
+    {
+        var go = new GameObject("Frame Lock", typeof(RectTransform));
+        var rt = (RectTransform)go.transform;
+        rt.SetParent(root, false);
+        rt.anchorMin = Vector2.zero;
+        rt.anchorMax = Vector2.one;
+        rt.offsetMin = rt.offsetMax = Vector2.zero;
+        _frameLockUi = go;
+
+        if (frameLockBorder > 0f)
+        {
+            Border(rt, new Vector2(0f, 1f), new Vector2(1f, 1f), new Vector2(0f, -frameLockBorder), Vector2.zero); // top
+            Border(rt, Vector2.zero, new Vector2(1f, 0f), Vector2.zero, new Vector2(0f, frameLockBorder));          // bottom
+            Border(rt, Vector2.zero, new Vector2(0f, 1f), Vector2.zero, new Vector2(frameLockBorder, 0f));          // left
+            Border(rt, new Vector2(1f, 0f), Vector2.one, new Vector2(-frameLockBorder, 0f), Vector2.zero);          // right
+        }
+
+        Text label = MakeText(rt, "Label", new Vector2(0.5f, 1f), new Vector2(600f, 44f), new Vector2(0f, -18f), 26, TextAnchor.UpperCenter);
+        label.text = "<b>FRAME LOCK</b>  (L)";
+        label.color = frameLockColor;
+        go.SetActive(false);
+    }
+
+    void Border(RectTransform parent, Vector2 anchorMin, Vector2 anchorMax, Vector2 offsetMin, Vector2 offsetMax)
+    {
+        var go = new GameObject("Border", typeof(RectTransform), typeof(Image));
+        var rt = (RectTransform)go.transform;
+        rt.SetParent(parent, false);
+        rt.anchorMin = anchorMin;
+        rt.anchorMax = anchorMax;
+        rt.offsetMin = offsetMin;
+        rt.offsetMax = offsetMax;
+        var image = go.GetComponent<Image>();
+        image.color = frameLockColor;
+        image.raycastTarget = false;
+    }
+
     /// <summary>Centred list of every key, two columns of key and action, hidden until F1 or the Controls button.</summary>
     void BuildControls(Transform root)
     {
@@ -258,7 +359,7 @@ public class HUD : MonoBehaviour
         var rt = (RectTransform)panel.transform;
         rt.SetParent(root, false);
         rt.anchorMin = rt.anchorMax = rt.pivot = new Vector2(0.5f, 0.5f);
-        rt.sizeDelta = new Vector2(1420f, 660f);
+        rt.sizeDelta = new Vector2(1420f, 790f);
         panel.GetComponent<Image>().color = new Color(0.07f, 0.07f, 0.08f, 0.94f);
         _controls = panel;
 
@@ -277,14 +378,14 @@ public class HUD : MonoBehaviour
                 actions.Append(action ?? "").Append('\n');
             }
             float x = 48f + c * 690f;
-            Text k = MakeText(rt, "Keys " + (c + 1), topLeft, new Vector2(270f, 440f), new Vector2(x, -118f), 21, TextAnchor.UpperLeft);
-            Text a = MakeText(rt, "Actions " + (c + 1), topLeft, new Vector2(370f, 440f), new Vector2(x + 275f, -118f), 21, TextAnchor.UpperLeft);
+            Text k = MakeText(rt, "Keys " + (c + 1), topLeft, new Vector2(270f, 580f), new Vector2(x, -118f), 21, TextAnchor.UpperLeft);
+            Text a = MakeText(rt, "Actions " + (c + 1), topLeft, new Vector2(390f, 580f), new Vector2(x + 275f, -118f), 21, TextAnchor.UpperLeft);
             k.text = keys.ToString();
             a.text = actions.ToString();
             k.horizontalOverflow = a.horizontalOverflow = HorizontalWrapMode.Overflow; // never wrap, so lines stay paired
         }
 
-        MakeButton(rt, "Close", new Vector2(0f, -280f), ToggleControls);
+        MakeButton(rt, "Close", new Vector2(0f, -350f), ToggleControls);
         panel.SetActive(false);
     }
 

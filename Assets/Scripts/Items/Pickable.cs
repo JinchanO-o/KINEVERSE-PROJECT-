@@ -57,6 +57,40 @@ public class Pickable : MonoBehaviour
         Vector3.Scale(_colliderBounds.center - _visualBounds.center, AbsScale).magnitude
         + WorldExtents(_colliderBounds).magnitude;
 
+    /// <summary>The localScale the item started with: its original size (100%).</summary>
+    public Vector3 StartScale => _startScale;
+
+    /// <summary>Current size as a percentage of the original size (the mean over the three local axes).</summary>
+    public float SizePercent
+    {
+        get
+        {
+            Vector3 s = transform.localScale;
+            float sum = 0f;
+            for (int i = 0; i < 3; i++)
+                sum += Mathf.Abs(_startScale[i]) > 1e-6f ? s[i] / _startScale[i] : 1f;
+            return sum / 3f * 100f;
+        }
+    }
+
+    /// <summary>
+    /// Metres from Center down to the lowest point of the colliders at the current pose: where the item touches
+    /// a surface it rests on. Used by the frame-lock drag.
+    /// </summary>
+    public float BottomOffset
+    {
+        get
+        {
+            Vector3 e = WorldExtents(_colliderBounds);
+            Vector3 up = Vector3.up;
+            float half = Mathf.Abs(Vector3.Dot(transform.right, up)) * e.x
+                       + Mathf.Abs(Vector3.Dot(transform.up, up)) * e.y
+                       + Mathf.Abs(Vector3.Dot(transform.forward, up)) * e.z;
+            Vector3 colliderCenter = transform.TransformPoint(_colliderBounds.center);
+            return Vector3.Dot(Center - colliderCenter, up) + half;
+        }
+    }
+
     /// <summary>The item's non-trigger colliders, on the root and its children.</summary>
     public IReadOnlyList<Collider> Colliders => _colliders;
 
@@ -83,7 +117,10 @@ public class Pickable : MonoBehaviour
     Rigidbody _body;
     bool _bodyWasKinematic;
     bool _manipulated;
+    bool _selected, _hovered;
     readonly List<GameObject> _outlines = new List<GameObject>();
+    readonly List<MeshRenderer> _outlineRenderers = new List<MeshRenderer>();
+    Material _outlineMaterial; // the material the outline copies currently use
 
     Vector3 AbsScale
     {
@@ -387,8 +424,39 @@ public class Pickable : MonoBehaviour
     /// <summary>Shows or hides the selection outline on every mesh of this item.</summary>
     public void SetSelected(bool on)
     {
-        if (on) EnsureOutlines();
-        foreach (GameObject o in _outlines) o.SetActive(on);
+        _selected = on;
+        RefreshOutline();
+    }
+
+    /// <summary>Shows or hides the lighter hover outline (the item under the crosshair or cursor). Selection wins.</summary>
+    public void SetHovered(bool on)
+    {
+        _hovered = on;
+        RefreshOutline();
+    }
+
+    void RefreshOutline()
+    {
+        HighlightManager hm = HighlightManager.Instance;
+        Material mat = hm == null ? null : _selected ? hm.SelectionMaterial : _hovered ? hm.HoverMaterial : null;
+        bool on = mat != null;
+        if (on)
+        {
+            EnsureOutlines();
+            if (mat != _outlineMaterial)
+            {
+                _outlineMaterial = mat;
+                foreach (MeshRenderer r in _outlineRenderers)
+                {
+                    if (r == null) continue;
+                    var mats = r.sharedMaterials;
+                    for (int i = 0; i < mats.Length; i++) mats[i] = mat;
+                    r.sharedMaterials = mats;
+                }
+            }
+        }
+        foreach (GameObject o in _outlines)
+            if (o != null) o.SetActive(on);
     }
 
     void EnsureOutlines()
@@ -396,6 +464,7 @@ public class Pickable : MonoBehaviour
         if (_outlines.Count > 0) return;
         Material mat = HighlightManager.Instance != null ? HighlightManager.Instance.SelectionMaterial : null;
         if (mat == null) return; // HighlightManager already warned about the missing material.
+        _outlineMaterial = mat;
 
         // Inverted hull: a copy of each mesh rendered with Cull Front, see Lab/InvertedHullOutline.
         // Each copy is a child of its mesh, so it follows any later move, rotation or scale.
@@ -416,6 +485,7 @@ public class Pickable : MonoBehaviour
             r.receiveShadows = false;
             outline.SetActive(false);
             _outlines.Add(outline);
+            _outlineRenderers.Add(r);
         }
 
         if (_outlines.Count == 0)
