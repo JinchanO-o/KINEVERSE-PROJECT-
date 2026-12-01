@@ -7,7 +7,8 @@ using UnityEngine.InputSystem;
 /// Thin wrapper so gameplay scripts never touch a specific input backend.
 /// Uses the new Input System when it is enabled, otherwise the legacy Input Manager.
 /// Keys: WASD move, Shift sprint, Ctrl crouch, RMB select, LMB move selected, R + RMB rotate selected,
-/// X/Y/Z axis tools, S + (+/-) resize, wheel distance, Space jump (when enabled), Esc pause, F1 controls.
+/// X/Y/Z axis tools, S + (+/-) or S + wheel resize, 1/2/3 size presets, Backspace size reset, Q/E 15 degree turns,
+/// wheel distance, L frame-lock view, Space jump (when enabled), Esc pause, F1 controls.
 /// </summary>
 public static class InputBridge
 {
@@ -170,6 +171,72 @@ public static class InputBridge
         return k != null && (k.minusKey.isPressed || k.numpadMinusKey.isPressed);
 #else
         return Input.GetKey(KeyCode.Minus) || Input.GetKey(KeyCode.KeypadMinus);
+#endif
+    }
+
+    /// <summary>L pressed this frame: toggle between walk mode and frame-lock mode.</summary>
+    public static bool ViewModeTogglePressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.lKey.wasPressedThisFrame;
+#else
+        return Input.GetKeyDown(KeyCode.L);
+#endif
+    }
+
+    /// <summary>Cursor position in screen pixels (origin bottom-left, like Input.mousePosition).</summary>
+    public static Vector2 MousePosition()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero;
+#else
+        return Input.mousePosition;
+#endif
+    }
+
+    /// <summary>Shift held: lifts the dragged item in frame-lock mode (Shift is sprint in walk mode).</summary>
+    public static bool LiftHeld() => Sprint();
+
+    /// <summary>Q (-1) or E (+1) pressed this frame: turn the selected item by one step. 0 when neither.</summary>
+    public static int RotateStepPressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        var k = Keyboard.current;
+        if (k == null) return 0;
+        return (k.eKey.wasPressedThisFrame ? 1 : 0) - (k.qKey.wasPressedThisFrame ? 1 : 0);
+#else
+        return (Input.GetKeyDown(KeyCode.E) ? 1 : 0) - (Input.GetKeyDown(KeyCode.Q) ? 1 : 0);
+#endif
+    }
+
+    /// <summary>
+    /// Size preset pressed this frame, as a fraction of the item's original size: 1 = 100%, 2 = 50%, 3 = 25%
+    /// (main row or numpad). 0 when none.
+    /// </summary>
+    public static float SizePresetPressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        var k = Keyboard.current;
+        if (k == null) return 0f;
+        if (k.digit1Key.wasPressedThisFrame || k.numpad1Key.wasPressedThisFrame) return 1f;
+        if (k.digit2Key.wasPressedThisFrame || k.numpad2Key.wasPressedThisFrame) return 0.5f;
+        if (k.digit3Key.wasPressedThisFrame || k.numpad3Key.wasPressedThisFrame) return 0.25f;
+        return 0f;
+#else
+        if (Input.GetKeyDown(KeyCode.Alpha1) || Input.GetKeyDown(KeyCode.Keypad1)) return 1f;
+        if (Input.GetKeyDown(KeyCode.Alpha2) || Input.GetKeyDown(KeyCode.Keypad2)) return 0.5f;
+        if (Input.GetKeyDown(KeyCode.Alpha3) || Input.GetKeyDown(KeyCode.Keypad3)) return 0.25f;
+        return 0f;
+#endif
+    }
+
+    /// <summary>Backspace pressed this frame: back to the item's original size.</summary>
+    public static bool ResetSizePressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.backspaceKey.wasPressedThisFrame;
+#else
+        return Input.GetKeyDown(KeyCode.Backspace);
 #endif
     }
 

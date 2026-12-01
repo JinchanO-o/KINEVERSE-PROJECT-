@@ -4,11 +4,12 @@ using UnityEngine;
 public enum HandState { Idle, Targeting, Selected, Holding, AxisMoving, Rotating, Scaling }
 
 /// <summary>
-/// Crosshair targeting and every way the player handles items:
-/// RMB select / deselect, LMB grab-and-drag of the selected item, R + RMB free rotation,
-/// hold X / Y / Z for axis moves (LMB drag) and axis rotation (RMB drag), hold S for resizing with + / -,
-/// the axis gizmo and wheel hold distance. It also publishes HandState and ReachTarget for HandController,
-/// which alone poses the hands.
+/// Targeting and every way the player handles items, in both view modes (see FrameLockView):
+/// walk mode aims with the screen centre, frame-lock mode (L) aims and drags with the mouse cursor.
+/// RMB select / deselect, LMB grab-and-drag of the selected item, R + RMB free rotation, Q / E 15 degree turns,
+/// hold X / Y / Z for axis moves (LMB drag) and axis rotation (RMB drag), hold S for resizing with + / - or the
+/// wheel, 1 / 2 / 3 size presets and Backspace to reset the size, the axis gizmo, the hover outline and the wheel
+/// hold distance. It also publishes HandState and ReachTarget for HandController, which alone poses the hands.
 /// Attach to the Player root next to PlayerController. Needs a HighlightManager in the scene.
 /// </summary>
 public class PlayerInteractor : MonoBehaviour
@@ -18,15 +19,25 @@ public class PlayerInteractor : MonoBehaviour
     public Camera playerCamera;
 
     [Header("Targeting")]
-    [Tooltip("Maximum centre-screen raycast distance in metres.")]
-    public float reach = 4f;
+    [Tooltip("Maximum aiming distance in metres in walk mode. Frame-lock mode reaches the whole framed area instead.")]
+    public float reach = 10f;
+    [Tooltip("Radius in metres of the sphere cast tried when the thin aiming ray misses, so thin pieces are easy to aim at.")]
+    public float aimRadius = 0.03f;
 
     [Header("Hold")]
     [Tooltip("Distance from camera to the held item in metres. Changed by the mouse wheel.")]
     public float holdDistance = 1.8f;
     [Tooltip("Closest the held item can be (metres).")] public float minHoldDistance = 0.8f;
-    [Tooltip("Farthest the held item can be (metres).")] public float maxHoldDistance = 6f;
-    [Tooltip("Metres added or removed per wheel notch while holding.")] public float wheelStep = 0.25f;
+    [Tooltip("Farthest the held item can be (metres).")] public float maxHoldDistance = 10f;
+    [Tooltip("Wheel step as a fraction of the current hold distance: 0.1 = 10% per notch, so far items move as quickly as near ones.")]
+    [Range(0.01f, 0.5f)] public float wheelStepFraction = 0.1f;
+    [Tooltip("Smallest step in metres per wheel notch, for items held close.")] public float wheelStep = 0.05f;
+
+    [Header("Frame-lock drag")]
+    [Tooltip("Metres the item rises per pixel of mouse movement with Shift held, per metre of camera distance.")]
+    public float liftSensitivity = 0.002f;
+    [Tooltip("Highest lift in metres above the surface under the cursor.")]
+    public float maxLift = 3f;
     [Tooltip("Hold point offset in camera space: x = right, y = up.")]
     public Vector2 holdOffset = new Vector2(0.18f, -0.12f);
     [Tooltip("Gap kept between a held item and any surface it stops against (metres).")]
@@ -37,9 +48,11 @@ public class PlayerInteractor : MonoBehaviour
     public float rotationSensitivity = 0.3f;
     [Tooltip("How quickly the item catches up with the mouse while rotating. Lower = smoother and floatier, higher = snappier.")]
     public float rotationSmoothing = 12f;
+    [Tooltip("Degrees per Q or E press: about the held X / Y / Z axis, or the world vertical when none is held.")]
+    public float rotateStepDegrees = 15f;
 
     [Header("Scale")]
-    [Tooltip("Size change per + or - press: 0.05 = 5%.")]
+    [Tooltip("Size change per + or - press or per wheel notch with S held: 0.05 = 5%.")]
     [Range(0.01f, 0.5f)] public float scaleStep = 0.05f;
 
     [Header("Axis Gizmo")]
@@ -65,6 +78,16 @@ public class PlayerInteractor : MonoBehaviour
     public HandState HandState { get; private set; }
     /// <summary>World point the hand reaches toward (centre of the item being handled or aimed at), or null.</summary>
     public Vector3? ReachTarget { get; private set; }
+    /// <summary>Frame-lock mode: aiming and dragging follow the mouse cursor instead of the screen centre.</summary>
+    public bool FrameLocked => _view != null && _view.IsActive;
+    /// <summary>Aiming distance this frame: reach in walk mode, the whole framed area in frame-lock mode.</summary>
+    public float CurrentReach => FrameLocked ? Mathf.Max(reach, _view.FrameReach) : reach;
+    /// <summary>Metres from the camera to the aimed-at point on the target, or -1 when nothing is targeted.</summary>
+    public float TargetDistance { get; private set; } = -1f;
+    /// <summary>The mouse is dragging the selected item this frame (carrying, rotating or an axis drag).</summary>
+    public bool IsDragging { get; private set; }
+    /// <summary>Metres the held item floats above the surface under the cursor (frame-lock drag).</summary>
+    public float Lift => _lift;
 
     const float MaxPendingRotation = 170f;
     const float ClickDragThreshold = 6f;   // pixels of RMB movement that turn a click into a drag
@@ -90,6 +113,14 @@ public class PlayerInteractor : MonoBehaviour
     float _scaleRepeatAt;
     Pickable _manipulated;
     bool _blocked;
+    FrameLockView _view;
+    int _pickableMask;
+    static readonly RaycastHit[] s_hits = new RaycastHit[32];
+
+    // Frame-lock drag: the item slides over whatever surface is under the cursor (see FrameLockHoldPoint).
+    Vector3 _dragOffset;      // horizontal offset from the surface point under the cursor to the item's centre
+    Vector3 _dragSurface;     // surface point under the cursor, last frame it was sampled
+    float _lift;              // metres above that surface
 
     void Awake()
     {
@@ -97,8 +128,11 @@ public class PlayerInteractor : MonoBehaviour
         if (playerCamera == null) playerCamera = player.playerCamera;
         _rayMask = ~LayerMask.GetMask("Player");
         _obstacleMask = player.obstacleMask & ~LayerMask.GetMask("Player", "Pickable");
-        _blockMask = _obstacleMask | LayerMask.GetMask("Pickable");
+        _pickableMask = LayerMask.GetMask("Pickable");
+        _blockMask = _obstacleMask | _pickableMask;
         _gizmo = AxisGizmo.Create(playerCamera, gizmoScreenSize, xAxisColor, yAxisColor, zAxisColor, activeAxisColor);
+        _view = GetComponent<FrameLockView>();
+        if (_view == null) _view = gameObject.AddComponent<FrameLockView>();
     }
 
     void Start()
@@ -126,6 +160,7 @@ public class PlayerInteractor : MonoBehaviour
 
         UpdateTarget();
         UpdateActiveAxis();
+        if (selection != null) selection.SetHovered(Held == null && Target != selected ? Target : null);
 
         IsScaling = selected != null && Held == null && InputBridge.ScaleKeyHeld();
         // Axis mode: an axis key held with a selection. With S held, the axis key only picks the resize axis.
@@ -155,6 +190,11 @@ public class PlayerInteractor : MonoBehaviour
         if (axisMove) selected.TryTranslate(AxisTranslation(selected, ActiveAxis, mouse), _blockMask);
         if (IsScaling) UpdateScaling(selected);
         else _scaleDirection = 0;
+        if (selected != null && Held == null && !IsRotating && !axisMove && !axisRotate)
+        {
+            UpdateStepRotation(selected);
+            UpdateSizePresets(selected);
+        }
 
         player.LookLocked = IsRotating || (axisMode && (InputBridge.GrabHeld() || InputBridge.RotateMouseHeld()));
         player.MovementLocked = IsScaling; // S doubles as walk-back, so walking pauses while resizing
@@ -168,14 +208,23 @@ public class PlayerInteractor : MonoBehaviour
 
         if (Held != null)
         {
-            float wheel = InputBridge.Wheel();
-            if (Mathf.Abs(wheel) > 0.001f)
-                holdDistance = Mathf.Clamp(holdDistance + wheel * wheelStep, minHoldDistance, maxHoldDistance);
-            MoveHeldItem(dt);
+            Vector3 holdPoint = FrameLocked ? FrameLockHoldPoint(mouse) : WalkHoldPoint();
+            MoveHeldItem(dt, holdPoint);
         }
 
+        IsDragging = Held != null || IsRotating || axisMove || axisRotate;
         if (_gizmo != null) _gizmo.Show(selected, selected != null ? ActiveAxis : Axis.None);
         UpdateHandState(selected, axisMove, axisRotate);
+    }
+
+    /// <summary>
+    /// Ends any grab and edit in progress, e.g. when the view mode changes. The selection stays.
+    /// </summary>
+    public void ReleaseAll()
+    {
+        if (Held != null) EndGrab();
+        StopEditing();
+        IsDragging = false;
     }
 
     /// <summary>
@@ -211,18 +260,49 @@ public class PlayerInteractor : MonoBehaviour
         SetManipulated(null);
     }
 
-    /// <summary>Raycast from the screen centre; the first blocking surface decides the target.</summary>
+    /// <summary>The aiming ray: through the screen centre in walk mode, through the mouse cursor in frame-lock mode.</summary>
+    public Ray AimRay()
+    {
+        if (FrameLocked) return playerCamera.ScreenPointToRay(InputBridge.MousePosition());
+        Transform cam = playerCamera.transform;
+        return new Ray(cam.position, cam.forward);
+    }
+
+    /// <summary>
+    /// Raycast along the aiming ray; the first blocking surface decides the target. When the thin ray finds no item,
+    /// a sphere cast of aimRadius against items only is tried, accepted if it hits before any wall the ray hit,
+    /// so thin pieces far away are still easy to aim at.
+    /// </summary>
     void UpdateTarget()
     {
         Pickable found = Held;
-        if (Held == null)
+        float distance = -1f;
+        Ray ray = AimRay();
+        float range = CurrentReach;
+        if (Held != null)
         {
-            Transform cam = playerCamera.transform;
-            if (Physics.Raycast(cam.position, cam.forward, out RaycastHit hit, reach, _rayMask, QueryTriggerInteraction.Ignore))
+            distance = Vector3.Distance(ray.origin, Held.Center);
+        }
+        else
+        {
+            float wall = range;
+            if (Physics.Raycast(ray, out RaycastHit hit, range, _rayMask, QueryTriggerInteraction.Ignore))
+            {
                 found = hit.collider.GetComponentInParent<Pickable>();
+                distance = hit.distance;
+                wall = hit.distance;
+            }
+            if (found == null && aimRadius > 0f &&
+                Physics.SphereCast(ray, aimRadius, out RaycastHit near, wall, _pickableMask, QueryTriggerInteraction.Ignore))
+            {
+                found = near.collider.GetComponentInParent<Pickable>();
+                if (found != null) distance = near.distance;
+            }
+            if (found == null) distance = -1f;
         }
 
         Target = found;
+        TargetDistance = distance;
     }
 
     /// <summary>
@@ -413,9 +493,22 @@ public class PlayerInteractor : MonoBehaviour
         return mouse.x * rotationSensitivity * facing;
     }
 
-    /// <summary>One resize step per + or - press, repeating while the key stays down.</summary>
+    /// <summary>
+    /// One resize step per + or - press, repeating while the key stays down, and one per wheel notch.
+    /// With X / Y / Z held only that local axis changes.
+    /// </summary>
     void UpdateScaling(Pickable item)
     {
+        float wheel = InputBridge.Wheel();
+        if (Mathf.Abs(wheel) > 0.001f)
+        {
+            float wheelFactor = Mathf.Pow(1f + scaleStep, wheel);
+            Vector3 s = item.transform.localScale;
+            if (ActiveAxis == Axis.None) s *= wheelFactor;
+            else s[(int)ActiveAxis] *= wheelFactor;
+            item.TryScale(s, _blockMask);
+        }
+
         int direction = InputBridge.ScaleUpHeld() ? 1 : InputBridge.ScaleDownHeld() ? -1 : 0;
         bool step = false;
         if (direction != 0 && direction != _scaleDirection)
@@ -438,6 +531,32 @@ public class PlayerInteractor : MonoBehaviour
         item.TryScale(scale, _blockMask);
     }
 
+    /// <summary>
+    /// Q / E: one rotateStepDegrees turn per press, collision-checked, about the held X / Y / Z axis or else the
+    /// world vertical through the item's centre.
+    /// </summary>
+    void UpdateStepRotation(Pickable item)
+    {
+        int step = InputBridge.RotateStepPressed();
+        if (step == 0) return;
+        Vector3 axis = ActiveAxis != Axis.None ? AxisDirection(item, ActiveAxis) : Vector3.up;
+        _pendingRotation = Quaternion.identity;
+        if (!item.TryRotate(step * rotateStepDegrees, axis, _blockMask))
+            HUD.ShowMessage("Blocked: not enough room to turn it", 1.5f);
+    }
+
+    /// <summary>1 / 2 / 3: 100% / 50% / 25% of the item's original size. Backspace: back to the original size.</summary>
+    void UpdateSizePresets(Pickable item)
+    {
+        float preset = InputBridge.SizePresetPressed();
+        if (InputBridge.ResetSizePressed()) preset = 1f;
+        if (preset <= 0f) return;
+        Vector3 target = item.StartScale * preset;
+        if ((item.transform.localScale - target).sqrMagnitude < 1e-12f) return;
+        if (!item.TryScale(target, _blockMask))
+            HUD.ShowMessage("Blocked: not enough room to resize it here", 1.5f);
+    }
+
     // ---------- Grab ----------
 
     void BeginGrab(Pickable item)
@@ -445,9 +564,88 @@ public class PlayerInteractor : MonoBehaviour
         Held = item;
         holdDistance = Mathf.Clamp(Vector3.Distance(playerCamera.transform.position, item.Center),
                                    minHoldDistance, maxHoldDistance);
+        if (FrameLocked) BeginFrameLockDrag(item);
         _blocked = false;
         player.IsHoldingItem = true;
         item.NotifyGrabbed();
+    }
+
+    /// <summary>Walk mode: the hold point sits in front of the camera at the hold distance; the wheel changes it.</summary>
+    Vector3 WalkHoldPoint()
+    {
+        float wheel = InputBridge.Wheel();
+        if (Mathf.Abs(wheel) > 0.001f)
+        {
+            // The step grows with the distance, so pushing a far item away is as quick as a near one.
+            float step = Mathf.Max(wheelStep, holdDistance * wheelStepFraction);
+            holdDistance = Mathf.Clamp(holdDistance + wheel * step, minHoldDistance, maxHoldDistance);
+        }
+        Transform cam = playerCamera.transform;
+        return cam.position + cam.forward * holdDistance + cam.right * holdOffset.x + cam.up * holdOffset.y;
+    }
+
+    /// <summary>
+    /// Frame-lock drag start: remembers the item's horizontal offset from the surface point under the cursor and its
+    /// height above that surface, so the item does not jump when the drag begins.
+    /// </summary>
+    void BeginFrameLockDrag(Pickable item)
+    {
+        Ray ray = AimRay();
+        if (!SurfaceUnderCursor(ray, item, item.Center.y - item.BottomOffset, out Vector3 surface))
+            surface = new Vector3(item.Center.x, item.Center.y - item.BottomOffset, item.Center.z);
+        _dragSurface = surface;
+        _dragOffset = Vector3.ProjectOnPlane(item.Center - surface, Vector3.up);
+        _lift = Mathf.Clamp(item.Center.y - item.BottomOffset - surface.y - skin, 0f, maxLift); // the hold point adds skin back
+    }
+
+    /// <summary>
+    /// Frame-lock mode: the item slides over the surface under the cursor (the floor or another item),
+    /// resting on it plus the lift. Shift + vertical mouse movement or the wheel raises and lowers it; while Shift
+    /// is held the item stays above the same spot.
+    /// </summary>
+    Vector3 FrameLockHoldPoint(Vector2 mouse)
+    {
+        float camDistance = Vector3.Distance(playerCamera.transform.position, Held.Center);
+        float wheel = InputBridge.Wheel();
+        if (Mathf.Abs(wheel) > 0.001f)
+            _lift += wheel * Mathf.Max(wheelStep, camDistance * wheelStepFraction * 0.5f);
+        bool lifting = InputBridge.LiftHeld();
+        if (lifting) _lift += mouse.y * liftSensitivity * camDistance;
+        _lift = Mathf.Clamp(_lift, 0f, maxLift);
+
+        if (!lifting && SurfaceUnderCursor(AimRay(), Held, _dragSurface.y, out Vector3 surface))
+            _dragSurface = surface;
+        return _dragSurface + _dragOffset + Vector3.up * (Held.BottomOffset + _lift + skin);
+    }
+
+    /// <summary>
+    /// The nearest roughly horizontal surface the ray hits (the floor, furniture and other items, never the
+    /// item itself). Steep hits and misses fall back to the horizontal plane at fallbackHeight. False if even
+    /// that plane is not in front of the camera.
+    /// </summary>
+    bool SurfaceUnderCursor(Ray ray, Pickable item, float fallbackHeight, out Vector3 point)
+    {
+        int count = Physics.RaycastNonAlloc(ray, s_hits, CurrentReach * 2f, _blockMask, QueryTriggerInteraction.Ignore);
+        float best = float.MaxValue;
+        bool found = false;
+        point = default;
+        for (int i = 0; i < count; i++)
+        {
+            RaycastHit h = s_hits[i];
+            if (h.distance >= best || h.collider.transform.IsChildOf(item.transform)) continue;
+            best = h.distance;
+            found = h.normal.y >= 0.5f; // a wall in front blocks the view: use the plane instead
+            point = h.point;
+        }
+        if (found) return true;
+
+        var plane = new Plane(Vector3.up, new Vector3(0f, fallbackHeight, 0f));
+        if (plane.Raycast(ray, out float enter) && enter <= CurrentReach * 2f)
+        {
+            point = ray.GetPoint(enter);
+            return true;
+        }
+        return false;
     }
 
     void EndGrab()
@@ -463,15 +661,11 @@ public class PlayerInteractor : MonoBehaviour
     /// Moves the held item's centre toward the hold point with weight-based lag, after two obstacle checks:
     /// (1) a sphere raycast from the camera to the hold point, (2) a sweep of the item itself.
     /// </summary>
-    void MoveHeldItem(float dt)
+    void MoveHeldItem(float dt, Vector3 holdPoint)
     {
         Transform cam = playerCamera.transform;
         float radius = Held.Radius;
-
-        // Hold point in front of the camera.
         Vector3 origin = cam.position;
-        Vector3 holdPoint = origin + cam.forward * holdDistance
-                          + cam.right * holdOffset.x + cam.up * holdOffset.y;
 
         // Check 1: camera -> hold point. Stop short of any wall, table or floor.
         Vector3 toHold = holdPoint - origin;

@@ -7,7 +7,7 @@ using UnityEngine;
 /// speed-synced footsteps. Attach to the Player root (requires CharacterController).
 /// Hierarchy: Player (this) > Head > Camera > hand root (HandController).
 /// The Head carries pitch and stance height; the Camera carries only the layered feel offsets (see HandleCameraFeel).
-/// The cursor lock is owned by HUD (locked while playing, free while paused).
+/// The cursor lock is owned by HUD and FrameLockView (locked while walking, free while paused or in frame-lock mode).
 /// </summary>
 [RequireComponent(typeof(CharacterController))]
 public class PlayerController : MonoBehaviour
@@ -65,8 +65,10 @@ public class PlayerController : MonoBehaviour
     [Tooltip("Bob cycles per metre walked. Higher = faster bob.")] public float bobPerMetre = 0.5f;
 
     [Header("Camera Feel")]
-    [Tooltip("FOV while walking.")] public float baseFov = 75f;
-    [Tooltip("FOV while sprinting.")] public float sprintFov = 85f;
+    [Tooltip("FOV while walking. About 90 shows the whole assembly area; keep it at or below 100 to avoid fisheye stretching.")]
+    [Range(50f, 100f)] public float baseFov = 90f;
+    [Tooltip("FOV while sprinting. Keep it at or below 100.")]
+    [Range(50f, 100f)] public float sprintFov = 95f;
     [Tooltip("How quickly the FOV transitions. Higher = faster.")] public float fovSpeed = 5f;
     [Tooltip("Sway strength while carrying an item (metres).")] public float heldSway = 0.006f;
 
@@ -92,7 +94,27 @@ public class PlayerController : MonoBehaviour
     /// <summary>Set by PlayerInteractor while S resizes an item (S is also walk-back); walking is paused.</summary>
     public bool MovementLocked { get; set; }
 
+    /// <summary>
+    /// Set by FrameLockView in frame-lock mode (L): mouse look, walking and crouching stop, and the camera's local
+    /// pose and FOV are left to FrameLockView. Gravity still applies. Turning it on or off freezes the look exactly
+    /// where it is, so neither switch makes the view jump.
+    /// </summary>
+    public bool FrameLocked
+    {
+        get => _frameLocked;
+        set
+        {
+            if (value == _frameLocked) return;
+            _frameLocked = value;
+            FreezeLook();
+        }
+    }
+
+    /// <summary>Camera local position as placed in the scene (before bob, sway and shake).</summary>
+    public Vector3 CameraRestLocal => _cameraRest;
+
     CharacterController _cc;
+    bool _frameLocked;
     Vector3 _velocity;
     float _yawTarget, _pitchTarget;
     float _yawSmooth, _pitchSmooth;
@@ -149,8 +171,15 @@ public class PlayerController : MonoBehaviour
         HandleLook(dt);
         HandleStance(dt);
         HandleMovement(dt);
-        HandleCameraFeel(dt);
+        if (!FrameLocked) HandleCameraFeel(dt);
         HandleFootsteps(dt);
+    }
+
+    /// <summary>Stops any look smoothing still in progress: the view stays exactly where it is now.</summary>
+    void FreezeLook()
+    {
+        _yawTarget = _yawSmooth;
+        _pitchTarget = _pitchSmooth;
     }
 
     /// <summary>Adds camera trauma in 0..1. Used when a held item hits an obstacle.</summary>
@@ -161,7 +190,7 @@ public class PlayerController : MonoBehaviour
 
     void HandleLook(float dt)
     {
-        Vector2 look = LookLocked ? Vector2.zero : InputBridge.Look();
+        Vector2 look = LookLocked || FrameLocked ? Vector2.zero : InputBridge.Look();
         _yawTarget += look.x * mouseSensitivity;
         _pitchTarget = Mathf.Clamp(_pitchTarget - look.y * mouseSensitivity, -maxPitch, maxPitch);
 
@@ -176,7 +205,8 @@ public class PlayerController : MonoBehaviour
 
     void HandleStance(float dt)
     {
-        bool wantCrouch = InputBridge.Crouch();
+        // In frame-lock mode the stance stays as it is, since the head carries the camera.
+        bool wantCrouch = FrameLocked ? IsCrouching : InputBridge.Crouch();
         if (!wantCrouch && IsCrouching)
         {
             // Only stand back up when the top of the standing capsule would be clear. The capsule may sit up to
@@ -197,7 +227,7 @@ public class PlayerController : MonoBehaviour
 
     void HandleMovement(float dt)
     {
-        Vector2 input = MovementLocked ? Vector2.zero : InputBridge.Move();
+        Vector2 input = MovementLocked || FrameLocked ? Vector2.zero : InputBridge.Move();
         Vector3 wish = transform.right * input.x + transform.forward * input.y;
         if (wish.sqrMagnitude > 1f) wish.Normalize();
 
@@ -212,7 +242,7 @@ public class PlayerController : MonoBehaviour
         _grounded = _cc.isGrounded;
         if (_grounded && _velocity.y < 0f) _velocity.y = -2f;
         else _velocity.y -= gravity * dt;
-        if (jumpEnabled && _grounded && !IsCrouching && !MovementLocked && InputBridge.JumpPressed())
+        if (jumpEnabled && _grounded && !IsCrouching && !MovementLocked && !FrameLocked && InputBridge.JumpPressed())
             _velocity.y = Mathf.Sqrt(2f * gravity * jumpHeight);
 
         _velocity = new Vector3(horizontal.x, _velocity.y, horizontal.z);
