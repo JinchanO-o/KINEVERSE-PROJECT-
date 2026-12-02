@@ -63,8 +63,8 @@ public class HUD : MonoBehaviour
         new (string, string)[]
         {
             ("<color=#8fd3ff>Parts bar and view</color>", null),
-            ("Cursor to left edge", "slide the parts bar out"),
-            ("Drag a part out (LMB)", "drop it on the stage where you release"),
+            ("P", "show or hide the parts bar in the middle"),
+            ("Click a part (LMB)", "it appears in the middle of the screen"),
             ("Release over the bar", "put a loose part back"),
             ("PIN (top of the bar)", "keep the bar open"),
             ("F", "frame the whole set again"),
@@ -215,9 +215,9 @@ public class HUD : MonoBehaviour
         else if (selected != null)
             _prompt.text = "Hold X/Y/Z for axis tools, S to resize, R + RMB or Q/E to rotate\nRMB on empty space to deselect";
         else if (stage && PartTray.IsPointerOver)
-            _prompt.text = "Drag a part out onto the stage";
+            _prompt.text = "Click a part to place it in the middle of the screen";
         else if (stage)
-            _prompt.text = "Move the cursor to the left edge for the parts bar. F frames the set, M shows the top view";
+            _prompt.text = "Press P for the parts bar. F frames the set, M shows the top view";
         else if (locked)
             _prompt.text = "Point at a part with the cursor. L to walk again";
         else

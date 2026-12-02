@@ -24,6 +24,7 @@ public class AssemblyArea : MonoBehaviour
 
     void OnDrawGizmos()
     {
+        if (Application.isPlaying) return; // Scene view only: no guide box in the Game view
         Gizmos.color = new Color(0.1f, 0.85f, 0.4f, 0.6f);
         Gizmos.DrawWireCube(transform.position, size);
     }

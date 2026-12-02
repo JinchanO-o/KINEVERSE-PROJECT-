@@ -22,7 +22,7 @@ public class PartTraySlot : MonoBehaviour, IPointerDownHandler, IPointerEnterHan
 
     public void OnPointerDown(PointerEventData eventData)
     {
-        if (eventData.button == PointerEventData.InputButton.Left && Tray != null) Tray.BeginDrag(Index);
+        if (eventData.button == PointerEventData.InputButton.Left && Tray != null) Tray.PlaceAtCentre(Index);
     }
 
     public void OnPointerEnter(PointerEventData eventData) => Hovered = true;

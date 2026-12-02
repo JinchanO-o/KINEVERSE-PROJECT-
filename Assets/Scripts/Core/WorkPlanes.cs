@@ -43,6 +43,8 @@ public class WorkPlanes : MonoBehaviour
     public Color minorLineColor = new Color(0.14f, 0.15f, 0.17f);
     [Tooltip("Colour of the bold lines (every majorEvery cells).")]
     public Color majorLineColor = new Color(0.30f, 0.34f, 0.40f);
+    [Tooltip("Draw the grid lines. Off: the planes are plain floorColor / wallColor, with no lines.")]
+    public bool showGrid = false;
 
     /// <summary>Bounds of the frame targets, measured at Awake (the area and the pieces where they were authored).</summary>
     public Bounds ContentBounds { get; private set; }
@@ -220,8 +222,8 @@ public class WorkPlanes : MonoBehaviour
             for (int x = 0; x < size; x++)
             {
                 Color c = background;
-                if (OnLine(x, cellPixels, 1) || OnLine(y, cellPixels, 1)) c = minorLineColor;
-                if (OnLine(x, size, 2) || OnLine(y, size, 2)) c = majorLineColor;
+                if (showGrid && (OnLine(x, cellPixels, 1) || OnLine(y, cellPixels, 1))) c = minorLineColor;
+                if (showGrid && (OnLine(x, size, 2) || OnLine(y, size, 2))) c = majorLineColor;
                 c.a = 1f;
                 pixels[y * size + x] = c;
             }

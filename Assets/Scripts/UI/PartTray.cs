@@ -13,8 +13,8 @@ using UnityEngine.UI;
 /// piece exactly at the drop point on the plane through the Assembly Area that faces the camera, standing on the floor
 /// and clear of other items, with a quick grow-in and a sound, and selects it. Releasing over the bar or outside the
 /// window cancels. Releasing a held piece that is not joined to anything over the bar puts it back.
-/// The bar slides out when the cursor touches the left edge (also while carrying a piece) and slides back 0.3 s after
-/// the cursor leaves it, unless pinned. Clicks on it never reach the scene (see BlocksScene).
+/// P opens the bar in the middle of the screen, and P again closes it, unless pinned.
+/// Clicks on it never reach the scene (see BlocksScene).
 /// Put on any object (e.g. a "Part Tray" object next to the HUD).
 /// </summary>
 [DefaultExecutionOrder(50)] // after PlayerInteractor, so a release this frame is already reflected in Held
@@ -43,12 +43,12 @@ public class PartTray : MonoBehaviour
     public float verticalMargin = 36f;
     [Tooltip("Width of the strip that stays visible while the bar is hidden, in reference pixels.")]
     public float peek = 6f;
-    [Tooltip("The bar slides out when the cursor is this many screen pixels from the left edge, or closer.")]
-    public float revealZone = 12f;
-    [Tooltip("Seconds the bar stays after the cursor leaves it.")]
-    public float hideDelay = 0.3f;
-    [Tooltip("Seconds of the slide in or out.")]
-    public float slideSeconds = 0.2f;
+    
+    
+    
+    
+    
+    
     [Tooltip("Start with the bar pinned open.")]
     public bool pinned;
 
@@ -102,7 +102,7 @@ public class PartTray : MonoBehaviour
     };
 
     readonly List<Slot> _slots = new List<Slot>();
-    RectTransform _canvas, _panel, _list;
+    RectTransform _canvas, _panel, _list, _tab;
     Image _pinImage;
     Text _pinLabel, _emptyLabel;
     RawImage _ghost;
@@ -113,7 +113,7 @@ public class PartTray : MonoBehaviour
     // so the edge does not open the bar before then.
     bool _cursorMoved;
     Vector2 _firstMouse = new Vector2(float.NaN, float.NaN);
-    float _slide, _hideAt = -1f;
+    
     Sprite _tick;
     static readonly Collider[] s_overlaps = new Collider[64];
 
@@ -140,7 +140,7 @@ public class PartTray : MonoBehaviour
 
         BuildUi();
         _open = pinned;
-        _slide = pinned ? 1f : 0f;
+        
         ApplySlide();
 
         if (manager == null)
@@ -162,7 +162,7 @@ public class PartTray : MonoBehaviour
         }
         bool inWindow = _cursorMoved && mouse.x >= 0f && mouse.y >= 0f && mouse.x < Screen.width && mouse.y < Screen.height;
         // The bar's rectangle on screen: only its thin strip while hidden, all of it while shown.
-        _pointerOver = inWindow && _panel != null && RectTransformUtility.RectangleContainsScreenPoint(_panel, mouse, null);
+        _pointerOver = inWindow && ((_panel != null && _panel.gameObject.activeSelf && RectTransformUtility.RectangleContainsScreenPoint(_panel, mouse, null)) || (_tab != null && RectTransformUtility.RectangleContainsScreenPoint(_tab, mouse, null)));
 
         if (HUD.IsPaused)
         {
@@ -179,36 +179,16 @@ public class PartTray : MonoBehaviour
 
     // ---------- Showing and hiding ----------
 
-    void UpdateVisibility(Vector2 mouse, bool inWindow)
+void UpdateVisibility(Vector2 mouse, bool inWindow)
     {
-        // The edge opens it whether or not a piece is being carried, so a carried piece can be put back.
-        bool atEdge = inWindow && mouse.x <= revealZone;
-        bool want = pinned || atEdge || (_open && _pointerOver);
-        if (want)
-        {
-            _open = true;
-            _hideAt = -1f;
-        }
-        else if (_open)
-        {
-            if (_hideAt < 0f) _hideAt = Time.unscaledTime + hideDelay;
-            else if (Time.unscaledTime >= _hideAt)
-            {
-                _open = false;
-                _hideAt = -1f;
-            }
-        }
-
-        float step = slideSeconds > 0f ? Time.unscaledDeltaTime / slideSeconds : 1f;
-        _slide = Mathf.MoveTowards(_slide, _open ? 1f : 0f, step);
+        // P shows or hides the bar in the middle of the screen; the cursor position does not.
+        if (InputBridge.PartsTogglePressed()) ToggleOpen();
         ApplySlide();
     }
 
-    void ApplySlide()
+void ApplySlide()
     {
-        if (_panel == null) return;
-        float k = Mathf.SmoothStep(0f, 1f, _slide);
-        _panel.anchoredPosition = new Vector2(Mathf.Lerp(-width + peek, 0f, k), 0f);
+        if (_panel != null && _panel.gameObject.activeSelf != _open) _panel.gameObject.SetActive(_open);
     }
 
     void TogglePin()
@@ -217,6 +197,14 @@ public class PartTray : MonoBehaviour
         if (pinned) _open = true;
         RefreshPin();
     }
+
+/// <summary>The tab on the left edge: opens the bar in the middle of the screen, or closes it (and unpins it).</summary>
+    void ToggleOpen()
+    {
+        if (pinned) { pinned = false; RefreshPin(); }
+        _open = !_open;
+    }
+
 
     void RefreshPin()
     {
@@ -431,6 +419,7 @@ public class PartTray : MonoBehaviour
         Slot s = _slots[index];
         if (StateOf(s) != SlotState.Available || s.Unit == null) return;
         _drag = s;
+        if (!pinned) _open = false; // closed while a piece is carried out, so it can be dropped on the play area
         if (_ghost != null)
         {
             _ghost.texture = s.thumbnail;
@@ -600,12 +589,53 @@ public class PartTray : MonoBehaviour
         scaler.matchWidthOrHeight = 0.5f;
         _canvas = (RectTransform)canvasGo.transform;
 
+        // The PARTS tab on the left edge: click it to show or hide the bar (P does the same).
+        _tab = NewRect("Parts Tab", _canvas);
+        _tab.anchorMin = new Vector2(0f, 0.5f);
+        _tab.anchorMax = new Vector2(0f, 0.5f);
+        _tab.pivot = new Vector2(0f, 0.5f);
+        _tab.sizeDelta = new Vector2(36f, 150f);
+        _tab.anchoredPosition = Vector2.zero;
+        var tabImage = _tab.gameObject.AddComponent<Image>();
+        tabImage.color = accentColor;
+        var tabButton = _tab.gameObject.AddComponent<Button>();
+        tabButton.targetGraphic = tabImage;
+        tabButton.onClick.AddListener(ToggleOpen);
+        Text tabLabel = NewText(_tab, "Label", "PARTS", 14, TextAnchor.MiddleCenter);
+        tabLabel.fontStyle = FontStyle.Bold;
+        tabLabel.color = new Color(0.05f, 0.08f, 0.1f, 1f);
+        var labelRt = (RectTransform)tabLabel.transform;
+        labelRt.anchorMin = labelRt.anchorMax = new Vector2(0.5f, 0.5f);
+        labelRt.sizeDelta = new Vector2(150f, 36f);
+        labelRt.localRotation = Quaternion.Euler(0f, 0f, 90f);
+
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+
         // The bar: anchored to the left edge, nearly full height.
         var panel = NewRect("Bar", _canvas);
         panel.anchorMin = new Vector2(0f, 0f);
         panel.anchorMax = new Vector2(0f, 1f);
         panel.pivot = new Vector2(0f, 0.5f);
         panel.sizeDelta = new Vector2(width, -2f * verticalMargin);
+        panel.anchoredPosition = new Vector2(36f, 0f); // right of the tab
         panel.gameObject.AddComponent<Image>().color = panelColor;
         _panel = panel;
 
@@ -774,5 +804,16 @@ public class PartTray : MonoBehaviour
         Vector2 ab = b - a;
         float t = Mathf.Clamp01(Vector2.Dot(p - a, ab) / ab.sqrMagnitude);
         return Vector2.Distance(p, a + ab * t);
+    }
+
+
+/// <summary>A left click on a slot: the part appears in the middle of the screen, selected, and the bar closes.</summary>
+    public void PlaceAtCentre(int index)
+    {
+        if (HUD.IsPaused || index < 0 || index >= _slots.Count) return;
+        Slot s = _slots[index];
+        if (StateOf(s) != SlotState.Available || s.Unit == null) return;
+        Drop(s, new Vector2(Screen.width * 0.5f, Screen.height * 0.5f));
+        if (!pinned) _open = false;
     }
 }

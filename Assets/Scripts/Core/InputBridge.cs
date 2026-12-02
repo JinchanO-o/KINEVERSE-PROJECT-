@@ -205,6 +205,17 @@ public static class InputBridge
 #endif
     }
 
+/// <summary>P pressed this frame: show or hide the parts bar in the middle of the screen.</summary>
+    public static bool PartsTogglePressed()
+    {
+#if ENABLE_INPUT_SYSTEM
+        return Keyboard.current != null && Keyboard.current.pKey.wasPressedThisFrame;
+#else
+        return Input.GetKeyDown(KeyCode.P);
+#endif
+    }
+
+
     /// <summary>Left mouse button released this frame (ends a drag out of the parts tray).</summary>
     public static bool GrabReleased()
     {
