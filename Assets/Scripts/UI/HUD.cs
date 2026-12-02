@@ -17,6 +17,8 @@ using UnityEngine.InputSystem.UI;
 /// </summary>
 public class HUD : MonoBehaviour
 {
+    public static HUD Instance { get; private set; }
+
     /// <summary>True while the pause menu is open. Other scripts check this to stop input and time.</summary>
     public static bool IsPaused { get; private set; }
 
@@ -48,6 +50,8 @@ public class HUD : MonoBehaviour
     GameObject _frameLockUi;
     GameObject _pauseMenu;
     GameObject _controls;
+    RectTransform _aiCursor;
+    Image _aiCursorImg;
     DepthOfField _dof;
     float _focus;
 
@@ -106,6 +110,7 @@ public class HUD : MonoBehaviour
 
     void Awake()
     {
+        Instance = this;
         // Reset static state in case the scene was reloaded while paused.
         IsPaused = false;
         Time.timeScale = 1f;
@@ -132,6 +137,7 @@ public class HUD : MonoBehaviour
 
     void OnDestroy()
     {
+        if (Instance == this) Instance = null;
         IsPaused = false;
         Time.timeScale = 1f;
         AudioListener.pause = false;
@@ -144,11 +150,48 @@ public class HUD : MonoBehaviour
         if (IsPaused || interactor == null) return;
 
         bool walk = WalkMode, locked = FrameLocked;
-        if (_crosshair != null && _crosshair.activeSelf != walk) _crosshair.SetActive(walk);
+        bool handMode = interactor.ControlMode == PlayerInteractor.ControlSourceMode.HandPointer;
+        if (_crosshair != null && _crosshair.activeSelf != (walk && !handMode)) _crosshair.SetActive(walk && !handMode);
         if (_frameLockUi != null && _frameLockUi.activeSelf != locked) _frameLockUi.SetActive(locked);
+        if (handMode)
+        {
+            if (Cursor.lockState != CursorLockMode.None) Cursor.lockState = CursorLockMode.None;
+            if (!Cursor.visible) Cursor.visible = true;
+        }
+        RefreshAiCursor(handMode);
         RefreshPrompt();
         RefreshInfo();
         RefreshFocus();
+    }
+
+    /// <summary>Called when WebGL exits pointer lock (e.g. first Escape press) so the pause menu opens immediately.</summary>
+    public void PauseFromPointerLockLost()
+    {
+        if (IsPaused) return;
+        if (interactor != null && interactor.ControlMode != PlayerInteractor.ControlSourceMode.MouseKeyboard) return;
+        SetPaused(true);
+    }
+
+    void RefreshAiCursor(bool handMode)
+    {
+        if (_aiCursor == null) return;
+        bool show = handMode && interactor != null && interactor.HasAiPointer;
+        if (_aiCursor.gameObject.activeSelf != show) _aiCursor.gameObject.SetActive(show);
+        if (!show) return;
+
+        Vector2 anchor = new Vector2(interactor.AiPointer.x, 1f - interactor.AiPointer.y);
+        _aiCursor.anchorMin = anchor;
+        _aiCursor.anchorMax = anchor;
+        if (_aiCursorImg != null)
+        {
+            _aiCursorImg.color = interactor.Held != null
+                ? new Color(1f, 0.54f, 0f, 0.95f)
+                : interactor.CurrentAiToolMode == PlayerInteractor.AiToolMode.Rotate
+                    ? new Color(1f, 0.76f, 0.2f, 0.95f)
+                    : interactor.CurrentAiToolMode == PlayerInteractor.AiToolMode.Scale
+                        ? new Color(0f, 0.9f, 0.65f, 0.95f)
+                        : new Color(0f, 0.85f, 1f, 0.95f);
+        }
     }
 
     // ---------- Pause ----------
@@ -159,7 +202,8 @@ public class HUD : MonoBehaviour
         if (_pauseMenu != null) _pauseMenu.SetActive(paused);
         Time.timeScale = paused ? 0f : 1f;
         AudioListener.pause = paused;           // silences ambience and footsteps
-        if (paused)
+        bool handMode = interactor != null && interactor.ControlMode == PlayerInteractor.ControlSourceMode.HandPointer;
+        if (paused || handMode)
         {
             Cursor.lockState = CursorLockMode.None;
             Cursor.visible = true;
@@ -315,6 +359,14 @@ public class HUD : MonoBehaviour
         Text hint = MakeText(root, "Controls Hint", new Vector2(0f, 0f), new Vector2(300f, 40f), new Vector2(24f, 20f), 20, TextAnchor.LowerLeft);
         hint.text = "<b>F1</b>  Controls";
         hint.color = new Color(1f, 1f, 1f, 0.6f);
+
+        // AI Hand Cursor (shown in HandPointer mode).
+        _aiCursor = MakeRect("AI Hand Cursor", root, new Vector2(0.5f, 0.5f), new Vector2(26f, 26f), Vector2.zero);
+        _aiCursor.pivot = new Vector2(0.5f, 0.5f);
+        _aiCursorImg = _aiCursor.gameObject.AddComponent<Image>();
+        _aiCursorImg.color = new Color(0f, 0.85f, 1f, 0.9f);
+        _aiCursorImg.raycastTarget = false;
+        _aiCursor.gameObject.SetActive(false);
 
         // Pause menu: full-screen dim panel with Resume, Controls and Quit.
         var panel = new GameObject("Pause Menu", typeof(RectTransform), typeof(Image));

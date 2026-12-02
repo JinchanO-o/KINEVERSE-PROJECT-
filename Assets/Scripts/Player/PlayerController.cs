@@ -115,6 +115,7 @@ public class PlayerController : MonoBehaviour
 
     CharacterController _cc;
     bool _frameLocked;
+    PlayerInteractor _interactor;
     Vector3 _velocity;
     float _yawTarget, _pitchTarget;
     float _yawSmooth, _pitchSmooth;
@@ -136,6 +137,7 @@ public class PlayerController : MonoBehaviour
     void Awake()
     {
         _cc = GetComponent<CharacterController>();
+        _interactor = GetComponent<PlayerInteractor>();
         if (playerCamera == null) playerCamera = GetComponentInChildren<Camera>();
         if (head == null) head = playerCamera.transform.parent;
 
@@ -188,9 +190,17 @@ public class PlayerController : MonoBehaviour
         _shake = Mathf.Min(1f, _shake + Mathf.Max(0f, amount));
     }
 
+    /// <summary>External yaw/pitch delta (e.g. from open-palm swipe gestures).</summary>
+    public void AddExternalLook(float yawDelta, float pitchDelta)
+    {
+        _yawTarget += yawDelta;
+        _pitchTarget = Mathf.Clamp(_pitchTarget + pitchDelta, -maxPitch, maxPitch);
+    }
+
     void HandleLook(float dt)
     {
-        Vector2 look = LookLocked || FrameLocked ? Vector2.zero : InputBridge.Look();
+        bool aiMode = _interactor != null && _interactor.ControlMode == PlayerInteractor.ControlSourceMode.HandPointer;
+        Vector2 look = (LookLocked || FrameLocked || aiMode) ? Vector2.zero : InputBridge.Look();
         _yawTarget += look.x * mouseSensitivity;
         _pitchTarget = Mathf.Clamp(_pitchTarget - look.y * mouseSensitivity, -maxPitch, maxPitch);
 

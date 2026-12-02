@@ -18,6 +18,8 @@ public enum HandState { Idle, Targeting, Selected, Holding, AxisMoving, Rotating
 /// </summary>
 public class PlayerInteractor : MonoBehaviour
 {
+    public enum ControlSourceMode { MouseKeyboard, HandPointer }
+    public enum AiToolMode { Move, Rotate, Scale }
     [Header("References")]
     [Tooltip("Optional first-person character. Empty: the 2.5D stage, aiming with the cursor at all times.")]
     public PlayerController player;
@@ -113,6 +115,12 @@ public class PlayerInteractor : MonoBehaviour
     /// <summary>Metres the held item floats above the surface under the cursor (frame-lock drag).</summary>
     public float Lift => _lift;
 
+    public ControlSourceMode ControlMode { get; private set; } = ControlSourceMode.MouseKeyboard;
+    public AiToolMode CurrentAiToolMode { get; private set; } = AiToolMode.Move;
+    public Vector2 AiPointer { get; private set; } = new Vector2(0.5f, 0.5f);
+    public bool HasAiPointer { get; private set; }
+    public float aiPointerSmoothSpeed = 20f;
+
     const float MaxPendingRotation = 170f;
     const float ClickDragThreshold = 6f;   // pixels of RMB movement that turn a click into a drag
     const float ScaleRepeatDelay = 0.4f;   // seconds before a held + or - starts repeating
@@ -146,6 +154,10 @@ public class PlayerInteractor : MonoBehaviour
                               // (stage drag: in-plane offset from the cursor's point on the drag plane)
     Vector3 _dragSurface;     // surface point under the cursor, last frame it was sampled
     float _lift;              // metres above that surface
+    bool _heldByAi;
+    float _aiRotateUntil;
+    float _aiScaleUntil;
+    Vector2 _aiPointerTarget = new Vector2(0.5f, 0.5f);
 
     void Awake()
     {
@@ -202,6 +214,9 @@ public class PlayerInteractor : MonoBehaviour
             if (playerCamera == null) return;
         }
         float dt = Time.deltaTime;
+        if (ControlMode == ControlSourceMode.HandPointer && HasAiPointer)
+            AiPointer = Vector2.Lerp(AiPointer, _aiPointerTarget, 1f - Mathf.Exp(-aiPointerSmoothSpeed * dt));
+
         HighlightManager selection = HighlightManager.Instance;
         Pickable selected = selection != null ? selection.Selected : null;
         Vector2 mouse = InputBridge.Look();
@@ -218,7 +233,7 @@ public class PlayerInteractor : MonoBehaviour
         // stay available otherwise (R + RMB = free tumble, X/Y/Z + RMB = rotation about one local axis).
         UpdateRotateArming(axisMode ? null : selected);
 
-        if (selection != null && !RotateArmed)
+        if (selection != null && !RotateArmed && ControlMode == ControlSourceMode.MouseKeyboard)
             HandleRightButton(selection, axisMode, mouse);
         selected = selection != null ? selection.Selected : null;
         if (!InputBridge.RotateMouseHeld()) _axisRotateDrag = false;
@@ -229,11 +244,13 @@ public class PlayerInteractor : MonoBehaviour
                      && Held == null && !InputBridge.GrabHeld();
         bool axisMove = axisMode && InputBridge.GrabHeld();
         bool axisRotate = axisMode && !axisMove && _axisRotateDrag;
+        bool aiRotActive = Time.time < _aiRotateUntil && selected != null;
+        bool aiScaleActive = Time.time < _aiScaleUntil && selected != null;
 
         if (IsRotating) QueueFreeRotation(selected, mouse);
         else if (axisRotate) QueueRotation(selected, AxisRotationAngle(selected, ActiveAxis, mouse), AxisDirection(selected, ActiveAxis), true);
         // Axis rotation stops at its current pose as soon as the drag or the axis key ends.
-        if (_pendingFromAxis && !axisRotate) _pendingRotation = Quaternion.identity;
+        if (_pendingFromAxis && !axisRotate && !aiRotActive) _pendingRotation = Quaternion.identity;
         ApplyPendingRotation(selected, dt);
 
         if (axisMove) selected.TryTranslate(AxisTranslation(selected, ActiveAxis, mouse), _blockMask);
@@ -250,24 +267,43 @@ public class PlayerInteractor : MonoBehaviour
             player.LookLocked = IsRotating || (axisMode && (InputBridge.GrabHeld() || InputBridge.RotateMouseHeld()));
             player.MovementLocked = IsScaling; // S doubles as walk-back, so walking pauses while resizing
         }
-        SetManipulated(IsRotating || axisMove || axisRotate || IsScaling ? selected : null);
+        SetManipulated(IsRotating || axisMove || axisRotate || IsScaling || aiRotActive ? selected : null);
 
         // Only the selected item may move, so deselecting the held item also drops it.
-        if (Held != null && (Held != selected || !InputBridge.GrabHeld()))
+        if (Held != null && (Held != selected || (!_heldByAi && !InputBridge.GrabHeld())))
             EndGrab();
-        if (Held == null && !IsRotating && !axisMode && !IsScaling && Target != null && Target == selected &&
+        if (ControlMode == ControlSourceMode.MouseKeyboard &&
+            Held == null && !IsRotating && !axisMode && !IsScaling && Target != null && Target == selected &&
             !PointerOverUI && InputBridge.GrabPressed())
+        {
+            _heldByAi = false;
             BeginGrab(Target);
+        }
 
-        if (Held != null)
+        if (Held != null && !(ControlMode == ControlSourceMode.HandPointer && CurrentAiToolMode == AiToolMode.Rotate))
         {
             if (StageMode)
             {
                 MoveOnDragPlane(dt);
             }
+            else if (FrameLocked)
+            {
+                Vector3 holdPoint = FrameLockHoldPoint(mouse);
+                HoldPoint = holdPoint;
+                MoveHeldItem(dt, holdPoint);
+            }
+            else if (_heldByAi)
+            {
+                float wheel = InputBridge.Wheel();
+                if (Mathf.Abs(wheel) > 0.001f)
+                    holdDistance = Mathf.Clamp(holdDistance + wheel * wheelStep, minHoldDistance, maxHoldDistance);
+                Vector3 holdPoint = CurrentHoldPoint();
+                HoldPoint = holdPoint;
+                MoveHeldItem(dt, holdPoint);
+            }
             else
             {
-                Vector3 holdPoint = FrameLocked ? FrameLockHoldPoint(mouse) : WalkHoldPoint();
+                Vector3 holdPoint = WalkHoldPoint();
                 HoldPoint = holdPoint;
                 MoveHeldItem(dt, holdPoint);
             }
@@ -275,7 +311,7 @@ public class PlayerInteractor : MonoBehaviour
 
         IsDragging = Held != null || IsRotating || axisMove || axisRotate;
         if (_gizmo != null) _gizmo.Show(selected, selected != null ? ActiveAxis : Axis.None);
-        UpdateHandState(selected, axisMove, axisRotate);
+        UpdateHandState(selected, axisMove, axisRotate || aiRotActive, aiScaleActive);
     }
 
     /// <summary>
@@ -292,12 +328,12 @@ public class PlayerInteractor : MonoBehaviour
     /// One hand state per frame, highest priority first. The reach point is the item being worked on, or else
     /// the item under the crosshair.
     /// </summary>
-    void UpdateHandState(Pickable selected, bool axisMove, bool axisRotate)
+    void UpdateHandState(Pickable selected, bool axisMove, bool axisRotate, bool aiScaleActive = false)
     {
-        bool editing = Held == null && (IsScaling || IsRotating || axisRotate || axisMove);
+        bool editing = Held == null && (IsScaling || aiScaleActive || IsRotating || axisRotate || axisMove);
         HandState = Held != null ? HandState.Holding
-                  : IsScaling ? HandState.Scaling
-                  : IsRotating || axisRotate ? HandState.Rotating
+                  : (IsScaling || aiScaleActive) ? HandState.Scaling
+                  : (IsRotating || axisRotate) ? HandState.Rotating
                   : axisMove ? HandState.AxisMoving
                   : selected != null ? HandState.Selected
                   : Target != null ? HandState.Targeting
@@ -335,9 +371,11 @@ public class PlayerInteractor : MonoBehaviour
         return events != null && events.IsPointerOverGameObject();
     }
 
-    /// <summary>The aiming ray: through the screen centre in walk mode, through the mouse cursor in frame-lock mode.</summary>
+    /// <summary>The aiming ray: through AI pointer in HandPointer mode, through the mouse cursor in frame-lock mode, or through the screen centre in walk mode.</summary>
     public Ray AimRay()
     {
+        if (ControlMode == ControlSourceMode.HandPointer && HasAiPointer)
+            return playerCamera.ViewportPointToRay(new Vector3(AiPointer.x, 1f - AiPointer.y, 0f));
         if (FrameLocked) return playerCamera.ScreenPointToRay(InputBridge.MousePosition());
         Transform cam = playerCamera.transform;
         return new Ray(cam.position, cam.forward);
@@ -506,7 +544,8 @@ public class PlayerInteractor : MonoBehaviour
     /// </summary>
     void ApplyPendingRotation(Pickable selected, float dt)
     {
-        if (selected == null || selected != _pendingItem || Held != null)
+        bool aiRotateHeld = Held != null && ControlMode == ControlSourceMode.HandPointer && CurrentAiToolMode == AiToolMode.Rotate;
+        if (selected == null || selected != _pendingItem || (Held != null && !aiRotateHeld))
         {
             _pendingRotation = Quaternion.identity;
             return;
@@ -810,8 +849,21 @@ public class PlayerInteractor : MonoBehaviour
         // The item keeps its current position: nothing else moves it.
         Pickable item = Held;
         Held = null;
+        _heldByAi = false;
         if (player != null) player.IsHoldingItem = false;
         if (item != null) item.NotifyReleased();
+    }
+
+    public Vector3 CurrentHoldPoint()
+    {
+        Transform cam = playerCamera.transform;
+        if (_heldByAi && HasAiPointer)
+        {
+            Ray ray = playerCamera.ViewportPointToRay(new Vector3(AiPointer.x, 1f - AiPointer.y, 0f));
+            return ray.origin + ray.direction * holdDistance;
+        }
+        return cam.position + cam.forward * holdDistance
+             + cam.right * holdOffset.x + cam.up * holdOffset.y;
     }
 
     /// <summary>
@@ -859,5 +911,116 @@ public class PlayerInteractor : MonoBehaviour
             if (player != null) player.AddShake(Mathf.Clamp01(impact / 3f) * 0.6f);
         }
         _blocked = hitNow;
+    }
+
+    // ---------- External AI Control API (Camera / Glove / WebGL) ----------
+
+    public void SetControlMode(ControlSourceMode mode)
+    {
+        if (ControlMode == mode) return;
+        ControlMode = mode;
+        if (mode == ControlSourceMode.MouseKeyboard)
+        {
+            HasAiPointer = false;
+            if (_heldByAi && Held != null) EndGrab();
+        }
+    }
+
+    public void SetAiPointer(Vector2 normalizedPos)
+    {
+        Vector2 clamped = new Vector2(Mathf.Clamp01(normalizedPos.x), Mathf.Clamp01(normalizedPos.y));
+        if (!HasAiPointer)
+        {
+            AiPointer = clamped;
+            HasAiPointer = true;
+        }
+        _aiPointerTarget = clamped;
+    }
+
+    public AiToolMode CycleAiToolMode()
+    {
+        CurrentAiToolMode = (AiToolMode)(((int)CurrentAiToolMode + 1) % 3);
+        return CurrentAiToolMode;
+    }
+
+    public void ExternalSelect()
+    {
+        UpdateTarget();
+        var selection = HighlightManager.Instance;
+        if (selection == null) return;
+        if (Target != null) selection.Toggle(Target);
+        else selection.Select(null);
+    }
+
+    public void ExternalBeginGrab()
+    {
+        if (Held != null) return;
+        UpdateTarget();
+        var selection = HighlightManager.Instance;
+        Pickable chosen = Target != null ? Target : (selection != null ? selection.Selected : null);
+        if (chosen == null) return;
+        if (selection != null && selection.Selected != chosen)
+            selection.Select(chosen);
+        _heldByAi = true;
+        BeginGrab(chosen);
+    }
+
+    public void ExternalEndGrab()
+    {
+        if (Held != null) EndGrab();
+    }
+
+    public void ExternalMove(Vector2 delta)
+    {
+        if (CurrentAiToolMode == AiToolMode.Rotate)
+        {
+            ExternalRotate(delta);
+            return;
+        }
+        if (CurrentAiToolMode == AiToolMode.Scale)
+        {
+            ExternalScale(-delta.y * 0.005f);
+            return;
+        }
+        if (Held == null) ExternalBeginGrab();
+    }
+
+    public void ExternalRotate(Vector2 delta)
+    {
+        var selection = HighlightManager.Instance;
+        Pickable item = Held != null ? Held : (selection != null ? selection.Selected : null);
+        if (item == null || playerCamera == null) return;
+        _aiRotateUntil = Time.time + 0.15f;
+        Transform cam = playerCamera.transform;
+        Quaternion q = Quaternion.AngleAxis(-delta.x * rotationSensitivity * 1.2f, cam.up)
+                     * Quaternion.AngleAxis(delta.y * rotationSensitivity * 1.2f, cam.right);
+        q.ToAngleAxis(out float angle, out Vector3 axis);
+        if (angle > 180f) angle -= 360f;
+        QueueRotation(item, angle, axis, false);
+    }
+
+    public void ExternalScale(float delta)
+    {
+        var selection = HighlightManager.Instance;
+        Pickable item = Held != null ? Held : (selection != null ? selection.Selected : null);
+        if (item == null) return;
+        _aiScaleUntil = Time.time + 0.15f;
+        if (Held != null)
+        {
+            if (StageMode && playerCamera != null)
+                Held.TryTranslate(playerCamera.transform.forward * (-delta * 2.0f), _blockMask);
+            else
+                holdDistance = Mathf.Clamp(holdDistance - delta * 2.0f, minHoldDistance, maxHoldDistance);
+            return;
+        }
+        float factor = Mathf.Clamp(1f + delta, 0.75f, 1.35f);
+        item.TryScale(item.transform.localScale * factor, _blockMask);
+    }
+
+    public void ExternalCancel()
+    {
+        if (Held != null) EndGrab();
+        var selection = HighlightManager.Instance;
+        if (selection != null) selection.Select(null);
     }
 }

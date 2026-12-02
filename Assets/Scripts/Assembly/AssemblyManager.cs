@@ -193,16 +193,25 @@ public class AssemblyManager : MonoBehaviour
         if (interactor == null) interactor = FindAnyObjectByType<PlayerInteractor>();
         if (!ResolveTemplate())
         {
-            enabled = false;
+            // Cho phép ProgressiveModelLoader gọi InitializeDynamicScene() sau khi tải xong bundle
             return;
         }
-        var stash = new GameObject("Assembly Stash");
-        stash.SetActive(false);
-        _stash = stash.transform;
-        _stash.SetParent(transform, false);
+        InitializeWithTemplate();
+    }
 
-        CreateVisuals();
-        if (logSnaps)
+    /// <summary>Khởi tạo cây lắp ghép khi templateRoot và các mảnh đã sẵn sàng (từ Scene hoặc AssetBundle).</summary>
+    public void InitializeWithTemplate()
+    {
+        if (templateRoot == null && !ResolveTemplate()) return;
+        if (_stash == null)
+        {
+            var stash = new GameObject("Assembly Stash");
+            stash.SetActive(false);
+            _stash = stash.transform;
+            _stash.SetParent(transform, false);
+        }
+        if (_guide == null) CreateVisuals();
+        if (logSnaps && _log == null)
         {
             _log = new AssemblyLog(logFileName, participantId);
             Debug.Log($"AssemblyManager: logging snaps to {_log.Path}", this);
@@ -210,10 +219,10 @@ public class AssemblyManager : MonoBehaviour
         BindPieces();
         CheckScales();
         ShowTemplate();
-
         foreach (AssemblyUnit unit in _units) _loosePieces.Add(unit.Pickable);
         IsReady = true;
         PiecesReady?.Invoke();
+        enabled = true;
     }
 
     void Update()
@@ -1069,7 +1078,7 @@ public class AssemblyManager : MonoBehaviour
     }
 
     /// <summary>Where PlayerInteractor is carrying the held item this frame (see PlayerInteractor.HoldPoint).</summary>
-    Vector3 HoldPoint() => interactor.HoldPoint;
+    Vector3 HoldPoint() => interactor != null ? interactor.HoldPoint : Vector3.zero;
 
     // ---------- Unfinished stages ----------
 

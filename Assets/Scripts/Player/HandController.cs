@@ -85,7 +85,7 @@ public class HandController : MonoBehaviour
 
     Transform _cam;
     HandClippingPrevention _leftClip, _rightClip;
-    Vector3 _posOffset, _rotOffset, _reach;
+    Vector3 _posOffset, _rotOffset, _reach, _aiTilt;
     float _bobWeight;
     Vector3 _laggedCamEuler;
     float _bobPhase;
@@ -126,6 +126,7 @@ public class HandController : MonoBehaviour
         _rotOffset = Vector3.Lerp(_rotOffset, pose.rotation, k);
         _bobWeight = Mathf.Lerp(_bobWeight, state == HandState.Idle || state == HandState.Targeting ? 1f : 0f, k);
         _reach = Vector3.Lerp(_reach, ReachOffset(pose.reach), k);
+        _aiTilt = Vector3.Lerp(_aiTilt, AiHandTilt(), k);
 
         // Breathing at rest, walk bob while moving.
         bool moving = player != null && player.HorizontalSpeed > moveThreshold;
@@ -146,7 +147,7 @@ public class HandController : MonoBehaviour
             Place(leftHand, _leftClip, leftRestPos + mirrored + new Vector3(bobX, bobY, 0f) + lean, leftRestRot + rot, dt);
         }
         if (rightHand != null)
-            Place(rightHand, _rightClip, rightRestPos + _posOffset + reachLocal + new Vector3(-bobX, bobY, 0f) + lean, rightRestRot + _rotOffset, dt);
+            Place(rightHand, _rightClip, rightRestPos + _posOffset + reachLocal + new Vector3(-bobX, bobY, 0f) + lean, rightRestRot + _rotOffset + _aiTilt, dt);
     }
 
     HandPose PoseFor(HandState state)
@@ -166,13 +167,49 @@ public class HandController : MonoBehaviour
     /// <summary>Camera-space offset that moves the right hand toward the reach point, scaled by the state's reach.</summary>
     Vector3 ReachOffset(float weight)
     {
-        if (weight <= 0f || _cam == null || interactor == null || !interactor.ReachTarget.HasValue) return Vector3.zero;
-        Vector3 local = _cam.InverseTransformPoint(interactor.ReachTarget.Value);
-        Vector3 goal = new Vector3(
-            Mathf.Clamp(local.x, ReachMin.x, ReachMax.x),
-            Mathf.Clamp(local.y, ReachMin.y, ReachMax.y),
-            Mathf.Clamp(local.z, ReachMin.z, ReachMax.z));
-        return (goal - reachOrigin) * weight;
+        if (_cam == null || interactor == null) return Vector3.zero;
+
+        if (interactor.ControlMode == PlayerInteractor.ControlSourceMode.HandPointer && interactor.HasAiPointer)
+        {
+            // Follow AI hand pointer smoothly in camera space even when not targeting an item.
+            float px = (interactor.AiPointer.x - 0.5f) * 0.68f;
+            float py = (0.5f - interactor.AiPointer.y) * 0.44f - 0.14f;
+            Vector3 aiGoal = new Vector3(
+                Mathf.Clamp(px, ReachMin.x, ReachMax.x),
+                Mathf.Clamp(py, ReachMin.y, ReachMax.y),
+                0.58f);
+            Vector3 aiOffset = aiGoal - reachOrigin;
+
+            if (weight > 0f && interactor.ReachTarget.HasValue)
+            {
+                Vector3 local = _cam.InverseTransformPoint(interactor.ReachTarget.Value);
+                Vector3 goal = new Vector3(
+                    Mathf.Clamp(local.x, ReachMin.x, ReachMax.x),
+                    Mathf.Clamp(local.y, ReachMin.y, ReachMax.y),
+                    Mathf.Clamp(local.z, ReachMin.z, ReachMax.z));
+                return Vector3.Lerp(aiOffset, goal - reachOrigin, weight);
+            }
+            return aiOffset;
+        }
+
+        if (weight <= 0f || !interactor.ReachTarget.HasValue) return Vector3.zero;
+        {
+            Vector3 local = _cam.InverseTransformPoint(interactor.ReachTarget.Value);
+            Vector3 goal = new Vector3(
+                Mathf.Clamp(local.x, ReachMin.x, ReachMax.x),
+                Mathf.Clamp(local.y, ReachMin.y, ReachMax.y),
+                Mathf.Clamp(local.z, ReachMin.z, ReachMax.z));
+            return (goal - reachOrigin) * weight;
+        }
+    }
+
+    Vector3 AiHandTilt()
+    {
+        if (interactor == null || interactor.ControlMode != PlayerInteractor.ControlSourceMode.HandPointer || !interactor.HasAiPointer)
+            return Vector3.zero;
+        float nx = interactor.AiPointer.x - 0.5f;
+        float ny = 0.5f - interactor.AiPointer.y;
+        return new Vector3(-ny * 24f, nx * 32f, -nx * 14f);
     }
 
     /// <summary>The hands trail a fast look by a few millimetres and lean opposite to it.</summary>
